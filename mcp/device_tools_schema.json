@@ -1,0 +1,1211 @@
+{
+  "source_version": "1.1.0",
+  "instructions": "TraceAOSP is an on-device in-core Android tracing, phone control, packet capture & reverse-engineering MCP server (zero Frida, zero root, zero Magisk, zero /system remount).\nSession logs live under /data/local/trace_aosp/sessions/<sid>/:\n  - modules.jsonl: loaded .so libraries (so_name, path, base, load_bias, size), passively detected bundled TLS symbols (bundled_tls_detected), opt-in bundled TLS hooks (tls_hook_armed), & dex_dump entries\n  - jni_map.jsonl: auto-captured ART RegisterNatives (class, method, sig -> so_name + offset)\n  - java/trace_pid_<pid>.jsonl: hooked Java class/method enter/leave (this, args, ret, exception, java_bt, override)\n  - native/trace_pid_<pid>.jsonl: hooked native .so function enter/leave (args, ret, arg*_pre, arg*_post, bt)\n  - net/tls_flows.jsonl: system BoringSSL AND auto-hooked bundled TLS plaintext SSL_read/SSL_write (pinning-proof, HTTP/1.x + HTTP/2, correlated by origin_call_id)\n  - net/packets.jsonl & net/capture_*.pcap: raw AF_PACKET network capture (TCP/UDP/DNS/HTTP/TLS-SNI/QUIC + DNS-IP resolved_host + UID/package)\n  - dumps/dex/, dumps/screen_*.png, dumps/*.bin: unpacked DEX, screenshots, and .so memory dumps\nCross-channel correlation keys: pid, tid, seq (per-PID monotonic), call_id, parent_call_id, origin_call_id.\nRecommended autonomous reverse-engineering workflow:\n  1. Start with passive capture: trace_set_config(target_package/target_apk/target_pid, profile='light' or 'network') (auto_hook_bundled_tls=false by default: zero inline modification of third-party .so) + net_pcap_start(target_package=...).\n  2. Call app_launch(package) (automatically reuses active session if already configured for that package), then inspect/drive the phone with device_interactive_elements (zero-conflict Accessibility daemon: ~5-40ms, multi-window, live video safe, never suppresses user AccessibilityServices, returns actions/tree_path/selector_hint/element_id), device_interact (native AccessibilityNodeInfo.performAction by element_id or selector), device_screenshot, device_ui_tree, device_tap, device_swipe, device_input_text, device_keyevent.\n  3. Inspect network traffic via net_get_http_flows (decodes HTTP/1.x AND HTTP/2 HPACK/Huffman + returns capture diagnostics), net_diagnose_capture (explicitly flags QUIC bypasses, undecrypted TCP:443 hosts, and bundled TLS libraries), get_tls_flows, and net_get_packets.\n  4. Only when diagnostics flag blind spots, escalate explicitly using Hook/Trace/Network controls: net_set_quic_block(enabled=true, target_package=...) for QUIC_BYPASS; trace_set_config(auto_hook_bundled_tls=true) or targeted trace_add_hook / trace_add_java_hook for BUNDLED_TLS_NOT_HOOKED / UNDECRYPTED_TLS_TRAFFIC.\n  5. Hook Java classes/methods live via trace_add_java_hook(class_name='com.foo.SignUtil', method_name='sign' | methods[] | batch hooks[]) (up to 256 rules; supports args/ret/backtrace + return override).\n  6. Call list_modules(pid), list_jni_natives(), and read_memory(pid, so_name, offset, disasm=true) to discover .so base addresses, JNI offsets, and ARM64/ARM32/Thumb-2 assembly.\n  7. Hook one or many native .so functions live via trace_add_hook(so_name='libtarget.so', offset/offsets[]/symbol/symbols[]/address+pid | batch hooks[] across multiple .so files, up to 512 slots; supports ARM64, 32-bit ARM/Thumb-2, & x86_64) — hot-arms live in ~150ms. Pass mode='asm_trace' for zero-ptrace ARM64 & ARM32/Thumb-2 per-instruction assembly execution trace and read it via get_asm_trace().\n  8. Optionally use trace_set_gate('open'/'close') around a UI action (e.g. device_tap) to isolate only that action.\n  9. Use get_java_trace, get_records, get_call_tree (unified Java+Native), search_all, and slice_algo_trace (Java+Native+TLS) to trace from network sink back to crypto/signing inputs.\n  10. For MITM proxy capture without root: call net_add_ca_cert(pem) + device_set_proxy(host_port='ip:port').\n",
+  "tools": [
+    {
+      "description": "Return Android device version, ABI, build fingerprint, gate status, and active TraceAOSP session.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "device_info"
+    },
+    {
+      "description": "List installed Android packages and UIDs (supports optional substring filter).",
+      "inputSchema": {
+        "properties": {
+          "filter": {
+            "description": "Optional substring filter on package name",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Max results (default 100)",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "list_packages"
+    },
+    {
+      "description": "List running Android processes with PID, UID, and cmdline/package name.",
+      "inputSchema": {
+        "properties": {
+          "filter": {
+            "description": "Optional substring filter on process name",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "list_processes"
+    },
+    {
+      "description": "List loaded .so libraries for a PID from /proc/<pid>/maps with exact base address and size.",
+      "inputSchema": {
+        "properties": {
+          "filter": {
+            "description": "Optional substring filter on .so path/name",
+            "type": "string"
+          },
+          "pid": {
+            "description": "Target process PID",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pid"
+        ],
+        "type": "object"
+      },
+      "name": "list_modules"
+    },
+    {
+      "description": "Launch an Android app package (optionally force-stopping first) and bind a fresh session if needed.",
+      "inputSchema": {
+        "properties": {
+          "force_stop": {
+            "description": "Force-stop app before launching (default true)",
+            "type": "boolean"
+          },
+          "new_session": {
+            "description": "Create a fresh session directory before launch (default: reuse active session if already configured for this package, else create new)",
+            "type": "boolean"
+          },
+          "package": {
+            "description": "Android package name, e.g. com.example.app",
+            "type": "string"
+          }
+        },
+        "required": [
+          "package"
+        ],
+        "type": "object"
+      },
+      "name": "app_launch"
+    },
+    {
+      "description": "Force-stop an Android package so buffered logs flush cleanly.",
+      "inputSchema": {
+        "properties": {
+          "package": {
+            "description": "Package name to stop (defaults to configured target_package)",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "app_stop"
+    },
+    {
+      "description": "Read bytes from a target process memory using either absolute address or so_name + offset; optionally disassembles ARM64, ARM32 (A32), or Thumb/Thumb-2 instructions when disasm=true.",
+      "inputSchema": {
+        "properties": {
+          "address": {
+            "description": "Absolute hex address (e.g. '0x7a12340000'; odd address on 32-bit selects Thumb)",
+            "type": "string"
+          },
+          "arch": {
+            "description": "Disassembly ISA: 'auto' (default, detects arm64 vs arm32/thumb from PID & LSB), 'arm64', 'arm32', or 'thumb'",
+            "type": "string"
+          },
+          "disasm": {
+            "description": "Decode read bytes as assembly instructions (default false)",
+            "type": "boolean"
+          },
+          "length": {
+            "description": "Number of bytes to read (1..4096, default 128)",
+            "type": "integer"
+          },
+          "offset": {
+            "description": "Optional hex offset added to so_name base (e.g. '0x1234' or odd '0x1235' for Thumb)",
+            "type": "string"
+          },
+          "pid": {
+            "description": "Target process PID",
+            "type": "integer"
+          },
+          "so_name": {
+            "description": "Optional .so basename/substring to resolve base address",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pid"
+        ],
+        "type": "object"
+      },
+      "name": "read_memory"
+    },
+    {
+      "description": "Dump a loaded (or unpacked in-memory) .so library from a running PID into the session dumps/ directory.",
+      "inputSchema": {
+        "properties": {
+          "pid": {
+            "description": "Target process PID",
+            "type": "integer"
+          },
+          "so_name": {
+            "description": "Target .so basename or substring",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pid",
+          "so_name"
+        ],
+        "type": "object"
+      },
+      "name": "dump_so"
+    },
+    {
+      "description": "Configure target Android app by package name, APK name/path, PID, or UID, plus trace profile (off/minimal/native/jni/network/full), Java/Native/TLS channels, and live gate mode.",
+      "inputSchema": {
+        "properties": {
+          "auto_hook_bundled_tls": {
+            "description": "Opt-in: auto-hook non-system bundled TLS libraries exporting SSL_write/SSL_read/mbedtls/wolfSSL/GnuTLS (default false for zero-intrusion passive capture; enable explicitly or use trace_add_hook when net_diagnose_capture flags BUNDLED_TLS_NOT_HOOKED)",
+            "type": "boolean"
+          },
+          "enabled": {
+            "description": "Master enable switch (default true)",
+            "type": "boolean"
+          },
+          "max_backtrace_depth": {
+            "description": "Max native/Java unwind frames (default 12)",
+            "type": "integer"
+          },
+          "new_session": {
+            "description": "Create a new session directory (default false)",
+            "type": "boolean"
+          },
+          "profile": {
+            "description": "Profile: off | minimal | light (recommended for heavy apps: all channels except dex_dump) | native | jni | network | full (default full)",
+            "type": "string"
+          },
+          "target_apk": {
+            "description": "Target APK filename or path substring (e.g. 'base.apk' or '/data/app/.../app.apk')",
+            "type": "string"
+          },
+          "target_package": {
+            "description": "Target app/package name (e.g. 'com.example.app') or '*' for all user apps",
+            "type": "string"
+          },
+          "target_pid": {
+            "description": "Target running process PID directly (-1 to disable)",
+            "type": "integer"
+          },
+          "target_uid": {
+            "description": "Optional UID filter (-1 to disable)",
+            "type": "integer"
+          },
+          "trace_dex_dump": {
+            "description": "Dump unpacked in-memory DEX files",
+            "type": "boolean"
+          },
+          "trace_java": {
+            "description": "Enable ART Java class/method hooks and tracing",
+            "type": "boolean"
+          },
+          "trace_jni": {
+            "description": "Record ART RegisterNatives mappings",
+            "type": "boolean"
+          },
+          "trace_modules": {
+            "description": "Record .so loads",
+            "type": "boolean"
+          },
+          "trace_native": {
+            "description": "Enable native .so inline function hooks",
+            "type": "boolean"
+          },
+          "trace_tls": {
+            "description": "Capture BoringSSL and bundled-TLS plaintext SSL_read/SSL_write",
+            "type": "boolean"
+          },
+          "use_gate": {
+            "description": "If true, record only while live gate is open (default false)",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "trace_set_config"
+    },
+    {
+      "description": "Open or close the live recording gate (/data/local/trace_aosp/.gate) without restarting the target app.",
+      "inputSchema": {
+        "properties": {
+          "state": {
+            "description": "'open' to start recording, 'close' to pause recording",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      },
+      "name": "trace_set_gate"
+    },
+    {
+      "description": "Add one or a batch of in-core ARM64 / 32-bit ARM (armeabi-v7a A32+Thumb-2) / x86_64 native inline hooks across one or multiple .so files (up to 512 slots) by offset (RVA), exported symbol, or absolute runtime address+pid. Supports mode='call', 'entry_only', or 'asm_trace' (ARM64 & ARM32/Thumb-2 instruction-level assembly trace, zero ptrace). Hot-arms live in ~150ms.",
+      "inputSchema": {
+        "properties": {
+          "address": {
+            "description": "Optional absolute runtime hex address (requires pid to auto-resolve so_name + offset)",
+            "type": "string"
+          },
+          "arg_count": {
+            "description": "Number of integer/pointer args to log (0..8, default 6)",
+            "type": "integer"
+          },
+          "arg_ptr_mask": {
+            "description": "Bitmask of args 0..7 to probe as pointers (default 63 / 0x3F)",
+            "type": "integer"
+          },
+          "backtrace": {
+            "description": "Capture native backtrace as so+offset frames (default true)",
+            "type": "boolean"
+          },
+          "dump_mem_bytes": {
+            "description": "Bytes to pre/post hexdump for valid pointer args (0..256, default 64)",
+            "type": "integer"
+          },
+          "follow_calls": {
+            "description": "For mode='asm_trace': 'same_so' (default: trace inside target .so, run external libc/libart natively) | 'none' | 'all'",
+            "type": "string"
+          },
+          "hooks": {
+            "description": "Batch mode: array of hook objects ({so_name, offset/offsets/symbol/symbols/address, pid, mode, arg_count, dump_mem_bytes, backtrace, max_hits, max_instructions, follow_calls}) across multiple .so files in one atomic update",
+            "type": "array"
+          },
+          "max_hits": {
+            "description": "Optional hit cap (0 = unlimited for call/entry_only; defaults to 1 for asm_trace)",
+            "type": "integer"
+          },
+          "max_instructions": {
+            "description": "For mode='asm_trace': max ARM64 instructions to record per call (default 20000, max 200000)",
+            "type": "integer"
+          },
+          "mode": {
+            "description": "Hook mode: 'call' (enter+leave, default), 'entry_only' (lightweight), or 'asm_trace' (ARM64 & ARM32/Thumb-2 per-instruction assembly trace)",
+            "type": "string"
+          },
+          "offset": {
+            "description": "Function RVA/offset from .so base, e.g. '0x1234' (on 32-bit ARM, odd offset like '0x1235' explicitly selects Thumb mode)",
+            "type": "string"
+          },
+          "offsets": {
+            "description": "Batch shorthand: list of RVA offsets (e.g. ['0x1000', '0x2000']) on so_name",
+            "type": "array"
+          },
+          "pid": {
+            "description": "Optional PID used to resolve absolute 'address' via /proc/<pid>/maps",
+            "type": "integer"
+          },
+          "so_name": {
+            "description": "Target .so basename or substring, e.g. 'libsign.so' (optional if address+pid or hooks[] given)",
+            "type": "string"
+          },
+          "symbol": {
+            "description": "Exported C/JNI symbol name (ELF64 & ELF32 supported; preserves ARM32 Thumb bit automatically)",
+            "type": "string"
+          },
+          "symbols": {
+            "description": "Batch shorthand: list of exported symbol names on so_name",
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "name": "trace_add_hook"
+    },
+    {
+      "description": "Remove a configured native hook by hook_id (or clear_all=true). Restores original bytes in running processes.",
+      "inputSchema": {
+        "properties": {
+          "clear_all": {
+            "description": "If true, remove all configured hooks",
+            "type": "boolean"
+          },
+          "hook_id": {
+            "description": "Hook ID to remove",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "trace_remove_hook"
+    },
+    {
+      "description": "List all configured native hooks in /data/local/trace_aosp/config.json.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "trace_list_hooks"
+    },
+    {
+      "description": "Hook and trace one or a batch of Java classes/methods directly inside ART (up to 256 rules; works on AOT/JIT-compiled & interpreted methods, hot-arms live in ~150ms without restart). Supports class_name+method_name/methods[] or batch hooks[]. Captures this, primitives, String UTF-8, byte[] hex, return value, exceptions, Java backtrace, and optional return override.",
+      "inputSchema": {
+        "properties": {
+          "backtrace": {
+            "description": "Capture Java call stack (default true)",
+            "type": "boolean"
+          },
+          "capture_args": {
+            "description": "Log Java argument values (default true)",
+            "type": "boolean"
+          },
+          "capture_ret": {
+            "description": "Log return value (default true)",
+            "type": "boolean"
+          },
+          "class_name": {
+            "description": "Java class name/substring (e.g. 'com.example.SignUtil', 'javax.crypto.Cipher', 'Lcom/foo/Bar;', or '*')",
+            "type": "string"
+          },
+          "hooks": {
+            "description": "Batch mode: array of Java hook objects ({class_name, method_name/methods, signature, capture_args, capture_ret, backtrace, max_hits, override_mode, override_type, override_int, override_str}) across multiple classes in one atomic update",
+            "type": "array"
+          },
+          "max_hits": {
+            "description": "Optional hit cap (0 = unlimited)",
+            "type": "integer"
+          },
+          "method_name": {
+            "description": "Method name (e.g. 'sign', 'doFinal', '<init>', 'encrypt*', or '*' for all methods in class)",
+            "type": "string"
+          },
+          "methods": {
+            "description": "Batch shorthand: list of method names on class_name",
+            "type": "array"
+          },
+          "override_int": {
+            "description": "Override value for bool (0/1), int, or long",
+            "type": "integer"
+          },
+          "override_mode": {
+            "description": "Optional hook action: 'none' (default) | 'after_call' | 'short_circuit'",
+            "type": "string"
+          },
+          "override_str": {
+            "description": "Override value for string return type",
+            "type": "string"
+          },
+          "override_type": {
+            "description": "Return override type: 'bool' | 'int' | 'long' | 'string' | 'null' | 'void'",
+            "type": "string"
+          },
+          "signature": {
+            "description": "Optional JNI signature filter, e.g. '(Ljava/lang/String;)[B'",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "trace_add_java_hook"
+    },
+    {
+      "description": "Remove a configured Java class/method hook by hook_id (or clear_all=true).",
+      "inputSchema": {
+        "properties": {
+          "clear_all": {
+            "description": "If true, remove all configured Java hooks",
+            "type": "boolean"
+          },
+          "hook_id": {
+            "description": "Java hook ID to remove",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "trace_remove_java_hook"
+    },
+    {
+      "description": "List all configured Java class/method hooks in /data/local/trace_aosp/config.json.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "trace_list_java_hooks"
+    },
+    {
+      "description": "Read and filter captured ART Java method hook enter/leave records from <session>/java/trace_pid_<pid>.jsonl.",
+      "inputSchema": {
+        "properties": {
+          "call_id": {
+            "description": "Optional call_id filter",
+            "type": "integer"
+          },
+          "class_name": {
+            "description": "Optional substring filter on Java class name",
+            "type": "string"
+          },
+          "contains": {
+            "description": "Optional raw substring filter on args/ret/backtrace",
+            "type": "string"
+          },
+          "cursor": {
+            "description": "0-based line offset for pagination (default 0)",
+            "type": "integer"
+          },
+          "limit": {
+            "description": "Max records (default 50, max 500)",
+            "type": "integer"
+          },
+          "method_name": {
+            "description": "Optional substring filter on Java method name",
+            "type": "string"
+          },
+          "pid": {
+            "description": "Optional PID filter (-1 for all PIDs)",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "get_java_trace"
+    },
+    {
+      "description": "List dynamically registered JNI native methods captured by ART RegisterNatives (reveals exact so_name + offset).",
+      "inputSchema": {
+        "properties": {
+          "filter": {
+            "description": "Optional substring filter on class, method, or so_name",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Max records (default 200)",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "list_jni_natives"
+    },
+    {
+      "description": "Wait until a trace condition is met (module_loaded substring, min_java_lines, min_native_lines, min_tls_lines, min_packet_lines, or timeout_ms).",
+      "inputSchema": {
+        "properties": {
+          "min_java_lines": {
+            "description": "Wait until Java hook trace has at least N lines",
+            "type": "integer"
+          },
+          "min_native_lines": {
+            "description": "Wait until native trace has at least N lines",
+            "type": "integer"
+          },
+          "min_packet_lines": {
+            "description": "Wait until net/packets.jsonl has at least N lines",
+            "type": "integer"
+          },
+          "min_tls_lines": {
+            "description": "Wait until net/tls_flows.jsonl has at least N lines",
+            "type": "integer"
+          },
+          "module_loaded": {
+            "description": "Wait until this .so substring appears in modules.jsonl",
+            "type": "string"
+          },
+          "timeout_ms": {
+            "description": "Maximum wait time in ms (default 10000)",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "wait_for"
+    },
+    {
+      "description": "Install a PEM CA certificate into /data/local/cacerts/<subject_hash_old>.0 so all Android apps trust it immediately as a System CA with zero root, zero /system remount, and zero /proc/mounts overlay artifacts.",
+      "inputSchema": {
+        "properties": {
+          "pem": {
+            "description": "PEM-encoded X.509 CA certificate (-----BEGIN CERTIFICATE-----...)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pem"
+        ],
+        "type": "object"
+      },
+      "name": "net_add_ca_cert"
+    },
+    {
+      "description": "List custom System-trusted CA certificates in /data/local/cacerts/ and Settings-installed /data/misc/user/0/cacerts-added/.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "net_list_ca_certs"
+    },
+    {
+      "description": "Remove a custom CA certificate from /data/local/cacerts/ by filename (e.g. '9a5ba575.0') or clear_all=true.",
+      "inputSchema": {
+        "properties": {
+          "clear_all": {
+            "description": "Remove all certs in /data/local/cacerts/",
+            "type": "boolean"
+          },
+          "filename": {
+            "description": "Certificate filename in /data/local/cacerts/ (no slashes)",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "net_remove_ca_cert"
+    },
+    {
+      "description": "Read BoringSSL plaintext SSL_read/SSL_write captures from net/tls_flows.jsonl (works even with SSL pinning).",
+      "inputSchema": {
+        "properties": {
+          "cursor": {
+            "description": "0-based line offset for pagination (default 0)",
+            "type": "integer"
+          },
+          "direction": {
+            "description": "Optional filter: 'write' | 'read'",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Max records (default 50)",
+            "type": "integer"
+          },
+          "sni_filter": {
+            "description": "Optional substring filter on TLS SNI hostname",
+            "type": "string"
+          },
+          "text_filter": {
+            "description": "Optional substring filter on captured payload text/hex",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "get_tls_flows"
+    },
+    {
+      "description": "Start live on-device network packet capture (AF_PACKET) saving both a Wireshark .pcap file and decoded JSONL records (IPv4/IPv6, TCP/UDP/DNS/HTTP/TLS-SNI/QUIC + DNS-IP correlation + UID/package tagging) under <session>/net/.",
+      "inputSchema": {
+        "properties": {
+          "block_quic": {
+            "description": "Reject UDP:443 via iptables/ip6tables for the target UID (or globally) during capture to force QUIC -> TCP HTTP/2 fallback (default false)",
+            "type": "boolean"
+          },
+          "host": {
+            "description": "Optional substring filter on IP, DNS qname, resolved_host, HTTP Host, or TLS SNI",
+            "type": "string"
+          },
+          "interface": {
+            "description": "Network interface: 'any' (default), 'wlan0', 'eth0', 'tun0', etc.",
+            "type": "string"
+          },
+          "max_packets": {
+            "description": "Auto-stop after N matched packets (default 10000, 0 = unlimited)",
+            "type": "integer"
+          },
+          "port": {
+            "description": "Optional TCP/UDP port filter (e.g. 443, 80, 53)",
+            "type": "integer"
+          },
+          "protocol": {
+            "description": "Optional filter: 'tcp' | 'udp' | 'dns' | 'http' | 'tls' | 'quic' | 'icmp'",
+            "type": "string"
+          },
+          "save_pcap": {
+            "description": "Write standard .pcap file alongside packets.jsonl (default true)",
+            "type": "boolean"
+          },
+          "target_package": {
+            "description": "Optional package filter (auto-resolves UID; defaults to unfiltered)",
+            "type": "string"
+          },
+          "target_uid": {
+            "description": "Optional explicit UID filter (-1 to disable)",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "net_pcap_start"
+    },
+    {
+      "description": "Stop the active on-device network packet capture, flush .pcap and packets.jsonl, clean up any capture-scoped QUIC block rule, and return capture statistics + blind-spot diagnostics.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "net_pcap_stop"
+    },
+    {
+      "description": "Inspect live on-device packet capture status, matched packet/byte/QUIC counts, filters, and .pcap path.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "net_pcap_status"
+    },
+    {
+      "description": "Enable or disable UDP:443 QUIC blocking via iptables/ip6tables REJECT (per-package UID or global) to force QUIC/HTTP3 apps to downgrade cleanly to TCP HTTP/2.",
+      "inputSchema": {
+        "properties": {
+          "enabled": {
+            "description": "true to reject UDP:443 (force TCP/HTTP2 fallback), false to remove QUIC block rule(s)",
+            "type": "boolean"
+          },
+          "target_package": {
+            "description": "Optional Android package name to scope UDP:443 blocking to its UID",
+            "type": "string"
+          },
+          "target_uid": {
+            "description": "Optional explicit UID (-1 or omitted = global when enabled, or clear all rules when disabled)",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "name": "net_set_quic_block"
+    },
+    {
+      "description": "Diagnose capture completeness and blind spots with zero prior app knowledge: cross-checks packets.jsonl (QUIC UDP:443 & TCP:443 hosts), tls_flows.jsonl (HTTP/1.x, HTTP/2, TLS libraries), and modules.jsonl (auto-hooked & unhooked bundled TLS candidates), emitting actionable warnings like Charles/Wireshark.",
+      "inputSchema": {
+        "properties": {
+          "session_dir": {
+            "description": "Optional session directory override (defaults to active session)",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "net_diagnose_capture"
+    },
+    {
+      "description": "Read and filter decoded network packets from <session>/net/packets.jsonl (TCP/UDP/DNS/HTTP/TLS-SNI/QUIC + resolved_host + UID/package).",
+      "inputSchema": {
+        "properties": {
+          "contains": {
+            "description": "Optional raw substring filter",
+            "type": "string"
+          },
+          "cursor": {
+            "description": "0-based line offset for pagination (default 0)",
+            "type": "integer"
+          },
+          "host": {
+            "description": "Optional substring filter on IP, DNS qname, resolved_host, HTTP Host, or TLS SNI",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Max packets to return (default 50, max 500)",
+            "type": "integer"
+          },
+          "package": {
+            "description": "Optional substring filter on correlated Android package name",
+            "type": "string"
+          },
+          "port": {
+            "description": "Optional source or destination port filter",
+            "type": "integer"
+          },
+          "protocol": {
+            "description": "Optional filter: 'tcp' | 'udp' | 'dns' | 'http' | 'tls' | 'quic' | 'icmp'",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "net_get_packets"
+    },
+    {
+      "description": "Extract structured HTTP/1.x and HTTP/2 (RFC 7541 HPACK + Huffman decoded) requests & responses from system BoringSSL, auto-hooked bundled TLS libraries (net/tls_flows.jsonl), and cleartext packets (net/packets.jsonl), alongside capture blind-spot diagnostics (QUIC/undecrypted TCP:443 warnings).",
+      "inputSchema": {
+        "properties": {
+          "case_insensitive": {
+            "description": "Case-insensitive matching for contains/path_filter (default true)",
+            "type": "boolean"
+          },
+          "contains": {
+            "description": "Optional substring filter on decoded headers or body",
+            "type": "string"
+          },
+          "host_filter": {
+            "description": "Optional case-insensitive substring filter on Host / :authority / SNI",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Max HTTP flows to return (default 50, max 200)",
+            "type": "integer"
+          },
+          "path_filter": {
+            "description": "Optional substring filter on HTTP path / request line",
+            "type": "string"
+          },
+          "source": {
+            "description": "Optional filter: 'all' (default) | 'tls' | 'pcap'",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "net_get_http_flows"
+    },
+    {
+      "description": "Capture the current Android phone screen as PNG, save to the active session dumps/ directory, and return it directly as an MCP image content block so the agent can visually inspect the UI.",
+      "inputSchema": {
+        "properties": {
+          "display_id": {
+            "description": "Optional display ID (default 0 / primary display)",
+            "type": "integer"
+          },
+          "label": {
+            "description": "Optional filename label suffix, e.g. 'login_screen'",
+            "type": "string"
+          },
+          "return_image": {
+            "description": "Include inline base64 PNG MCP image block (default true)",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "device_screenshot"
+    },
+    {
+      "description": "Inspect all live interactive Android UI elements across active windows using TraceAOSP's zero-conflict Accessibility daemon (UiAutomation with FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES: ~5-40ms, works on live video/animated screens without idle timeout, and NEVER disconnects user-developed AccessibilityServices). Returns aggregated accessible labels, view IDs with screen uniqueness counts, real AccessibilityAction lists, tree paths, clickable ancestors, ready-to-use AccessibilityService selector hints, foreground Activity, and cached element_ids (e1, e2, ...) usable directly in device_interact.",
+      "inputSchema": {
+        "properties": {
+          "all_windows": {
+            "description": "Inspect all interactive windows including dialogs, popups, IME, overlays (default true)",
+            "type": "boolean"
+          },
+          "filter": {
+            "description": "Optional case-insensitive substring filter on label, text, content_desc, hint_text, resource_id, or class",
+            "type": "string"
+          },
+          "include_context": {
+            "description": "Include foreground package/activity and enabled AccessibilityService list (default true)",
+            "type": "boolean"
+          },
+          "include_non_interactive": {
+            "description": "Also include non-interactive labels/text nodes with clickable_ancestor_id (default false)",
+            "type": "boolean"
+          },
+          "include_not_important": {
+            "description": "Include views marked not important for accessibility, useful for WebView/Flutter/Compose (default false)",
+            "type": "boolean"
+          },
+          "limit": {
+            "description": "Max elements to return (default 150, max 500)",
+            "type": "integer"
+          },
+          "package": {
+            "description": "Optional package name filter",
+            "type": "string"
+          },
+          "types": {
+            "description": "Optional filter: subset of ['click','long_click','input','scroll','check','dismiss','focus','all']; default returns all interactive elements",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "visible_only": {
+            "description": "Only return elements visible to user (default true)",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "device_interactive_elements"
+    },
+    {
+      "description": "Perform a native AccessibilityNodeInfo.performAction (or global accessibility action) on an interactive element by element_id (e.g. 'e3' from device_interactive_elements) or by AccessibilityService selector (resource_id / text / content_desc / class). Lets AccessibilityService developers directly verify whether semantic actions (ACTION_CLICK, ACTION_SET_TEXT, ACTION_SCROLL_FORWARD, etc.) succeed on the target view, with optional fallback_tap=true for custom views that ignore semantic click.",
+      "inputSchema": {
+        "properties": {
+          "action": {
+            "description": "Action: 'click' (default) | 'long_click' | 'set_text' | 'clear_text' | 'scroll_forward' | 'scroll_backward' | 'focus' | 'dismiss' | 'back' | 'home' | 'recents' | 'notifications' | 'quick_settings'",
+            "type": "string"
+          },
+          "class": {
+            "description": "Optional widget class filter (e.g. 'EditText' or 'android.widget.Button')",
+            "type": "string"
+          },
+          "climb_to_clickable": {
+            "description": "If matched node is not clickable, walk up to nearest clickable ancestor (default true)",
+            "type": "boolean"
+          },
+          "content_desc": {
+            "description": "contentDescription selector (exact or substring match)",
+            "type": "string"
+          },
+          "element_id": {
+            "description": "Cached element ID from latest device_interactive_elements (e.g. 'e1')",
+            "type": "string"
+          },
+          "fallback_tap": {
+            "description": "If performAction(click/long_click) returns false, fall back to input tap/swipe at center_x,center_y (default false)",
+            "type": "boolean"
+          },
+          "index": {
+            "description": "0-based match index when selector matches multiple nodes (default 0)",
+            "type": "integer"
+          },
+          "input_text": {
+            "description": "Text to set when action='set_text'",
+            "type": "string"
+          },
+          "resource_id": {
+            "description": "Accessibility viewIdResourceName selector (e.g. 'com.android.settings:id/search_action_bar')",
+            "type": "string"
+          },
+          "text": {
+            "description": "Visible text selector (exact or substring match)",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "device_interact"
+    },
+    {
+      "description": "Dump the current Android UI accessibility hierarchy and parse visible/clickable elements with text, resource_id, content_desc, bounds, and center_x/center_y coordinates for reliable tapping. Automatically uses the fast zero-conflict TraceAOSP Accessibility daemon when raw_xml=false; for rich AccessibilityService development metadata (actions, selector_hint, multi-window), prefer device_interactive_elements.",
+      "inputSchema": {
+        "properties": {
+          "clickable_only": {
+            "description": "Return only clickable/interactive elements (default false)",
+            "type": "boolean"
+          },
+          "filter": {
+            "description": "Optional substring filter on text, content_desc, resource_id, or class",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Max parsed nodes to return (default 150)",
+            "type": "integer"
+          },
+          "raw_xml": {
+            "description": "Include raw uiautomator XML string (default false)",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "device_ui_tree"
+    },
+    {
+      "description": "Tap (or long-press) screen coordinates (x, y) on the Android device.",
+      "inputSchema": {
+        "properties": {
+          "duration_ms": {
+            "description": "Optional press duration in ms (>0 performs long-press via swipe)",
+            "type": "integer"
+          },
+          "x": {
+            "description": "X pixel coordinate",
+            "type": "integer"
+          },
+          "y": {
+            "description": "Y pixel coordinate",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "x",
+          "y"
+        ],
+        "type": "object"
+      },
+      "name": "device_tap"
+    },
+    {
+      "description": "Swipe from (x1, y1) to (x2, y2) over duration_ms (e.g. scrolling lists, dismissing dialogs).",
+      "inputSchema": {
+        "properties": {
+          "duration_ms": {
+            "description": "Swipe duration in ms (default 300)",
+            "type": "integer"
+          },
+          "x1": {
+            "description": "Start X pixel coordinate",
+            "type": "integer"
+          },
+          "x2": {
+            "description": "End X pixel coordinate",
+            "type": "integer"
+          },
+          "y1": {
+            "description": "Start Y pixel coordinate",
+            "type": "integer"
+          },
+          "y2": {
+            "description": "End Y pixel coordinate",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "x1",
+          "y1",
+          "x2",
+          "y2"
+        ],
+        "type": "object"
+      },
+      "name": "device_swipe"
+    },
+    {
+      "description": "Type text into the currently focused Android input field (optionally pressing Enter afterwards).",
+      "inputSchema": {
+        "properties": {
+          "press_enter": {
+            "description": "Send KEYCODE_ENTER after typing (default false)",
+            "type": "boolean"
+          },
+          "text": {
+            "description": "ASCII text to type into the focused field",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "device_input_text"
+    },
+    {
+      "description": "Send an Android hardware/navigation keyevent (e.g. HOME, BACK, ENTER, DEL, WAKEUP, POWER, APP_SWITCH, or keycode).",
+      "inputSchema": {
+        "properties": {
+          "key": {
+            "description": "Key name (HOME, BACK, ENTER, DEL, WAKEUP, POWER, APP_SWITCH, MENU) or integer keycode",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      },
+      "name": "device_keyevent"
+    },
+    {
+      "description": "Inspect current screen resolution, density, wake state, and currently focused foreground app/activity.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "device_screen_state"
+    },
+    {
+      "description": "Open a URL or custom deep link on the phone via Android ActivityManager (am start VIEW).",
+      "inputSchema": {
+        "properties": {
+          "package": {
+            "description": "Optional target package to handle the URI",
+            "type": "string"
+          },
+          "url": {
+            "description": "HTTP(S) URL or app deep link URI (e.g. 'myapp://open/item?id=1')",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "name": "device_open_url"
+    },
+    {
+      "description": "Set or clear the Android global HTTP proxy (settings put global http_proxy) to route traffic through a MITM proxy alongside TraceAOSP's stealth CA store.",
+      "inputSchema": {
+        "properties": {
+          "host_port": {
+            "description": "Proxy 'host:port' (e.g. '10.0.2.2:8080'), or empty/':0' to clear",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "device_set_proxy"
+    },
+    {
+      "description": "Summarize the active trace session: record counts and byte sizes across native, modules, jni_map, tls, and dumps.",
+      "inputSchema": {
+        "properties": {
+          "session_dir": {
+            "description": "Optional session directory override",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "get_summary"
+    },
+    {
+      "description": "Stream and paginate JSONL records from a trace channel (native | modules | jni_map | tls | packets | java) with substring/field filters.",
+      "inputSchema": {
+        "properties": {
+          "call_id": {
+            "description": "Optional call_id filter",
+            "type": "integer"
+          },
+          "channel": {
+            "description": "Channel: native | modules | jni_map | tls | packets | java",
+            "type": "string"
+          },
+          "contains": {
+            "description": "Optional substring filter on raw JSON line",
+            "type": "string"
+          },
+          "cursor": {
+            "description": "0-based global matched-or-raw line offset (default 0)",
+            "type": "integer"
+          },
+          "hook_id": {
+            "description": "Optional hook_id filter for native channel",
+            "type": "integer"
+          },
+          "limit": {
+            "description": "Max records to return (default 50, max 500)",
+            "type": "integer"
+          },
+          "pid": {
+            "description": "Optional PID filter for per-PID channels",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "channel"
+        ],
+        "type": "object"
+      },
+      "name": "get_records"
+    },
+    {
+      "description": "Search across all trace channels (native, modules, jni_map, tls, packets, java) for a substring (e.g. token, signature, URL, hex bytes).",
+      "inputSchema": {
+        "properties": {
+          "limit": {
+            "description": "Max total matches (default 50)",
+            "type": "integer"
+          },
+          "query": {
+            "description": "Substring to search for across all JSONL logs",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "search_all"
+    },
+    {
+      "description": "Backward-slice native function calls, pointer memory diffs (arg*_pre -> arg*_post), and TLS packets around a sink seq or call_id.",
+      "inputSchema": {
+        "properties": {
+          "origin_call_id": {
+            "description": "Optional origin_call_id to focus on its ancestor/child call chain",
+            "type": "integer"
+          },
+          "pid": {
+            "description": "Target PID",
+            "type": "integer"
+          },
+          "sink_seq": {
+            "description": "Target seq number (e.g. from a tls_write record)",
+            "type": "integer"
+          },
+          "window_seq": {
+            "description": "How many seq steps before sink_seq to include (default 200)",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pid"
+        ],
+        "type": "object"
+      },
+      "name": "slice_algo_trace"
+    },
+    {
+      "description": "Reconstruct unified Java + Native call hierarchy (call_id -> parent_call_id) across ART Java hooks and inline .so hooks with durations, args, return values, exceptions, and pre/post memory diffs.",
+      "inputSchema": {
+        "properties": {
+          "filter": {
+            "description": "Optional substring filter on class, method, or so_name",
+            "type": "string"
+          },
+          "layer": {
+            "description": "Optional filter: 'all' (default) | 'java' | 'native'",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Max call nodes to return (default 100, max 500)",
+            "type": "integer"
+          },
+          "pid": {
+            "description": "Optional PID filter (-1 for all PIDs)",
+            "type": "integer"
+          },
+          "root_call_id": {
+            "description": "Optional root call_id to inspect its subtree (0 = all roots)",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "get_call_tree"
+    },
+    {
+      "description": "List dumped in-memory .dex, .so, screenshot .png, and network capture .pcap files saved in the active session.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_dumps"
+    },
+    {
+      "description": "Read and disassemble a captured ARM64 or 32-bit ARM/Thumb-2 instruction-level assembly execution trace produced by trace_add_hook(mode='asm_trace'). Decodes each executed opcode into assembly with per-instruction register diffs (x0..x30/sp/nzcv on ARM64; r0..r12/sp/lr/nzcv on ARM32/Thumb) and external calls.",
+      "inputSchema": {
+        "properties": {
+          "contains": {
+            "description": "Optional substring filter on disassembled instruction, register diff, or so+offset",
+            "type": "string"
+          },
+          "cursor": {
+            "description": "0-based instruction record offset for pagination (default 0)",
+            "type": "integer"
+          },
+          "file": {
+            "description": "Optional asm_trace_*.jsonl filename or full path (defaults to latest trace in active session dumps/)",
+            "type": "string"
+          },
+          "format": {
+            "description": "'text' (default, compact Unidbg-style assembly lines) | 'json' (structured records)",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Max instructions to return (default 200, max 1000)",
+            "type": "integer"
+          },
+          "so_filter": {
+            "description": "Optional .so basename substring filter",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "get_asm_trace"
+    }
+  ]
+}
