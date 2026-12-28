@@ -1,6 +1,6 @@
 {
-  "source_version": "1.1.0",
-  "instructions": "TraceAOSP is an on-device in-core Android tracing, phone control, packet capture & reverse-engineering MCP server (zero Frida, zero root, zero Magisk, zero /system remount).\nSession logs live under /data/local/trace_aosp/sessions/<sid>/:\n  - modules.jsonl: loaded .so libraries (so_name, path, base, load_bias, size), passively detected bundled TLS symbols (bundled_tls_detected), opt-in bundled TLS hooks (tls_hook_armed), & dex_dump entries\n  - jni_map.jsonl: auto-captured ART RegisterNatives (class, method, sig -> so_name + offset)\n  - java/trace_pid_<pid>.jsonl: hooked Java class/method enter/leave (this, args, ret, exception, java_bt, override)\n  - native/trace_pid_<pid>.jsonl: hooked native .so function enter/leave (args, ret, arg*_pre, arg*_post, bt)\n  - net/tls_flows.jsonl: system BoringSSL AND auto-hooked bundled TLS plaintext SSL_read/SSL_write (pinning-proof, HTTP/1.x + HTTP/2, correlated by origin_call_id)\n  - net/packets.jsonl & net/capture_*.pcap: raw AF_PACKET network capture (TCP/UDP/DNS/HTTP/TLS-SNI/QUIC + DNS-IP resolved_host + UID/package)\n  - dumps/dex/, dumps/screen_*.png, dumps/*.bin: unpacked DEX, screenshots, and .so memory dumps\nCross-channel correlation keys: pid, tid, seq (per-PID monotonic), call_id, parent_call_id, origin_call_id.\nRecommended autonomous reverse-engineering workflow:\n  1. Start with passive capture: trace_set_config(target_package/target_apk/target_pid, profile='light' or 'network') (auto_hook_bundled_tls=false by default: zero inline modification of third-party .so) + net_pcap_start(target_package=...).\n  2. Call app_launch(package) (automatically reuses active session if already configured for that package), then inspect/drive the phone with device_interactive_elements (zero-conflict Accessibility daemon: ~5-40ms, multi-window, live video safe, never suppresses user AccessibilityServices, returns actions/tree_path/selector_hint/element_id), device_interact (native AccessibilityNodeInfo.performAction by element_id or selector), device_screenshot, device_ui_tree, device_tap, device_swipe, device_input_text, device_keyevent.\n  3. Inspect network traffic via net_get_http_flows (decodes HTTP/1.x AND HTTP/2 HPACK/Huffman + returns capture diagnostics), net_diagnose_capture (explicitly flags QUIC bypasses, undecrypted TCP:443 hosts, and bundled TLS libraries), get_tls_flows, and net_get_packets.\n  4. Only when diagnostics flag blind spots, escalate explicitly using Hook/Trace/Network controls: net_set_quic_block(enabled=true, target_package=...) for QUIC_BYPASS; trace_set_config(auto_hook_bundled_tls=true) or targeted trace_add_hook / trace_add_java_hook for BUNDLED_TLS_NOT_HOOKED / UNDECRYPTED_TLS_TRAFFIC.\n  5. Hook Java classes/methods live via trace_add_java_hook(class_name='com.foo.SignUtil', method_name='sign' | methods[] | batch hooks[]) (up to 256 rules; supports args/ret/backtrace + return override).\n  6. Call list_modules(pid), list_jni_natives(), and read_memory(pid, so_name, offset, disasm=true) to discover .so base addresses, JNI offsets, and ARM64/ARM32/Thumb-2 assembly.\n  7. Hook one or many native .so functions live via trace_add_hook(so_name='libtarget.so', offset/offsets[]/symbol/symbols[]/address+pid | batch hooks[] across multiple .so files, up to 512 slots; supports ARM64, 32-bit ARM/Thumb-2, & x86_64) — hot-arms live in ~150ms. Pass mode='asm_trace' for zero-ptrace ARM64 & ARM32/Thumb-2 per-instruction assembly execution trace and read it via get_asm_trace().\n  8. Optionally use trace_set_gate('open'/'close') around a UI action (e.g. device_tap) to isolate only that action.\n  9. Use get_java_trace, get_records, get_call_tree (unified Java+Native), search_all, and slice_algo_trace (Java+Native+TLS) to trace from network sink back to crypto/signing inputs.\n  10. For MITM proxy capture without root: call net_add_ca_cert(pem) + device_set_proxy(host_port='ip:port').\n",
+  "source_version": "1.2.0",
+  "instructions": "TraceAOSP is an on-device in-core Android tracing, phone control, packet capture & reverse-engineering MCP server (zero Frida, zero root, zero Magisk, zero /system remount).\nSession logs live under /data/local/trace_aosp/sessions/<sid>/:\n  - modules.jsonl: loaded .so libraries (so_name, path, base, load_bias, size), passively detected bundled TLS symbols (bundled_tls_detected), opt-in bundled TLS hooks (tls_hook_armed), & dex_dump entries\n  - jni_map.jsonl: auto-captured ART RegisterNatives (class, method, sig -> so_name + offset)\n  - java/trace_pid_<pid>.jsonl: hooked Java class/method enter/leave (this, args, ret, exception, java_bt, override)\n  - native/trace_pid_<pid>.jsonl: hooked native .so function enter/leave (args x0..x9, ret, arg0..9_pre/post up to 4096B, bt; hook_id is an integer)\n  - net/tls_flows.jsonl: system BoringSSL AND auto-hooked bundled TLS plaintext SSL_read/SSL_write up to max_tls_bytes (65536B, pinning-proof, HTTP/1.x + HTTP/2, correlated by origin_call_id)\n  - net/packets.jsonl & net/capture_*.pcap: raw AF_PACKET network capture (TCP/UDP/DNS/HTTP/TLS-SNI/QUIC + DNS-IP resolved_host + UID/package)\n  - dumps/dex/, dumps/screen_*.png, dumps/*.bin: unpacked DEX, screenshots, and .so memory dumps\nCross-channel correlation keys: pid, tid, seq (per-PID monotonic), call_id, parent_call_id, origin_call_id.\nRecommended autonomous reverse-engineering workflow:\n  1. Start with passive capture: trace_set_config(target_package/target_apk/target_pid, profile='light' or 'network') (auto_hook_bundled_tls=false by default: zero inline modification of third-party .so) + net_pcap_start(target_package=...).\n  2. Call app_launch(package) (automatically reuses active session if already configured for that package), then inspect/drive the phone with device_interactive_elements (zero-conflict Accessibility daemon: ~5-40ms, multi-window, live video safe, never suppresses user AccessibilityServices, returns actions/tree_path/selector_hint/element_id), device_interact (native AccessibilityNodeInfo.performAction by element_id or selector), device_screenshot, device_ui_tree, device_tap, device_swipe, device_input_text, device_keyevent.\n  3. Inspect network traffic via net_get_http_flows (decodes HTTP/1.x AND HTTP/2 HPACK/Huffman + returns capture diagnostics), net_pcap_stop (returns compact diagnostics with undecrypted_tcp_hosts, truncated_tls_records, and warnings), net_diagnose_capture (full per-host breakdown & bundled_tls_candidates), get_tls_flows (reports captured_bytes & truncated_at), and net_get_packets.\n  4. Only when diagnostics flag blind spots, escalate explicitly using Hook/Trace/Network controls: net_set_quic_block(enabled=true, target_package=...) for QUIC_BYPASS; trace_set_config(auto_hook_bundled_tls=true) or targeted trace_add_hook / trace_add_java_hook for BUNDLED_TLS_NOT_HOOKED / UNDECRYPTED_TLS_TRAFFIC.\n  5. Hook Java classes/methods live via trace_add_java_hook(class_name='com.foo.SignUtil', method_name='sign' | methods[] | batch hooks[]) (up to 256 rules; supports args/ret/backtrace + return override).\n  6. Call list_modules(pid), list_jni_natives(), and read_memory(pid, so_name, offset, disasm=true) to discover .so base addresses, JNI offsets, and ARM64/ARM32/Thumb-2 assembly.\n  7. Hook one or many native .so functions live via trace_add_hook(so_name='libtarget.so', offset/offsets[]/symbol/symbols[]/address+pid | batch hooks[] across multiple .so files, up to 512 slots; arg_count up to 10 incl. x8, dump_mem_bytes up to 4096, sample_rate/count_only; supports ARM64, 32-bit ARM/Thumb-2, & x86_64) — hot-arms live in ~150ms. Use mode='entry_only' for zero-stack-leak mid-function/loop hooks, or mode='asm_trace' for zero-ptrace ARM64 & ARM32/Thumb-2 per-instruction assembly execution trace (read via get_asm_trace()).\n  8. Optionally use trace_set_gate('open'/'close') around a UI action (e.g. device_tap) to isolate only that action.\n  9. Use get_java_trace, get_records, get_call_tree (unified Java+Native), search_all, and slice_algo_trace (Java+Native+TLS) to trace from network sink back to crypto/signing inputs.\n  10. For MITM proxy capture without root: call net_add_ca_cert(pem) + device_set_proxy(host_port='ip:port').\n",
   "tools": [
     {
       "description": "Return Android device version, ABI, build fingerprint, gate status, and active TraceAOSP session.",
@@ -174,6 +174,10 @@
             "description": "Max native/Java unwind frames (default 12)",
             "type": "integer"
           },
+          "max_tls_bytes": {
+            "description": "Max plaintext bytes captured per TLS read/write record (256..65536, default 65536)",
+            "type": "integer"
+          },
           "new_session": {
             "description": "Create a new session directory (default false)",
             "type": "boolean"
@@ -256,19 +260,23 @@
             "type": "string"
           },
           "arg_count": {
-            "description": "Number of integer/pointer args to log (0..8, default 6)",
+            "description": "Number of integer/pointer args to log (0..10, default 6; ARM64: 9 captures x0..x8 incl. indirect result ptr, 10 captures x0..x9)",
             "type": "integer"
           },
           "arg_ptr_mask": {
-            "description": "Bitmask of args 0..7 to probe as pointers (default 63 / 0x3F)",
+            "description": "Bitmask of args 0..9 (0..1023) to probe as pointers (defaults to (1<<arg_count)-1 when omitted, e.g. 0x1FF for arg_count=9)",
             "type": "integer"
           },
           "backtrace": {
             "description": "Capture native backtrace as so+offset frames (default true)",
             "type": "boolean"
           },
+          "count_only": {
+            "description": "If true, only increment atomic hit counter with zero per-hit JSONL I/O (emits compact native_count milestone records at 1/10/100/.../max_hits or every sample_rate hits)",
+            "type": "boolean"
+          },
           "dump_mem_bytes": {
-            "description": "Bytes to pre/post hexdump for valid pointer args (0..256, default 64)",
+            "description": "Bytes to pre/post hexdump synchronously for valid pointer args & ret_mem (0..4096, default 64)",
             "type": "integer"
           },
           "follow_calls": {
@@ -276,7 +284,7 @@
             "type": "string"
           },
           "hooks": {
-            "description": "Batch mode: array of hook objects ({so_name, offset/offsets/symbol/symbols/address, pid, mode, arg_count, dump_mem_bytes, backtrace, max_hits, max_instructions, follow_calls}) across multiple .so files in one atomic update",
+            "description": "Batch mode: array of hook objects ({so_name, offset/offsets/symbol/symbols/address, pid, mode, arg_count, dump_mem_bytes, arg_ptr_mask, backtrace, max_hits, sample_rate, count_only, max_instructions, follow_calls}) across multiple .so files in one atomic update",
             "type": "array"
           },
           "max_hits": {
@@ -288,7 +296,7 @@
             "type": "integer"
           },
           "mode": {
-            "description": "Hook mode: 'call' (enter+leave, default), 'entry_only' (lightweight), or 'asm_trace' (ARM64 & ARM32/Thumb-2 per-instruction assembly trace)",
+            "description": "Hook mode: 'call' (enter+leave, default), 'entry_only' (zero-stack-leak tail-jump; safe inside loops/mid-function), or 'asm_trace' (ARM64 & ARM32/Thumb-2 per-instruction assembly trace)",
             "type": "string"
           },
           "offset": {
@@ -301,6 +309,10 @@
           },
           "pid": {
             "description": "Optional PID used to resolve absolute 'address' via /proc/<pid>/maps",
+            "type": "integer"
+          },
+          "sample_rate": {
+            "description": "Log 1 out of every N hits (default 1 = every hit; e.g. 100 logs hit 1, 100, 200, ... while still counting every hit)",
             "type": "integer"
           },
           "so_name": {
@@ -634,7 +646,7 @@
       "name": "net_pcap_start"
     },
     {
-      "description": "Stop the active on-device network packet capture, flush .pcap and packets.jsonl, clean up any capture-scoped QUIC block rule, and return capture statistics + blind-spot diagnostics.",
+      "description": "Stop the active on-device network packet capture, flush .pcap and packets.jsonl, clean up any capture-scoped QUIC block rule, and return capture statistics + actionable diagnostics (QUIC counts, undecrypted_tcp_hosts, truncated_tls_records, warnings).",
       "inputSchema": {
         "properties": {},
         "type": "object"
@@ -1070,7 +1082,7 @@
             "type": "integer"
           },
           "hook_id": {
-            "description": "Optional hook_id filter for native channel",
+            "description": "Optional hook_id filter for native channel (stored as integer in JSONL, e.g. 7; accepts int or numeric string — prefer this over contains)",
             "type": "integer"
           },
           "limit": {

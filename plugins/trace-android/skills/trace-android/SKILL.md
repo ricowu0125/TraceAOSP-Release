@@ -58,8 +58,9 @@ Always follow this clean, generalizable pipeline so you never interfere with unk
      native `AccessibilityNodeInfo.performAction(...)` directly, or combine `device_screenshot()`
      + `device_tap` / `device_swipe` / `device_input_text` / `device_keyevent`.
 3. Inspect captured HTTP/HTTPS traffic & check blind spots:
-   - `net_get_http_flows()` (decodes HTTP/1.x + HTTP/2 HPACK/Huffman + gzip/deflate)
-   - `net_diagnose_capture()` (mandatory check when expected requests/headers are missing!)
+   - `net_get_http_flows()` (decodes HTTP/1.x + HTTP/2 HPACK/Huffman + gzip/deflate; binary protobuf/zstd bodies are UTF-8 safe)
+   - `net_pcap_stop()` automatically returns compact capture `diagnostics` (`quic_packets`, `undecrypted_tcp_hosts`, `truncated_tls_records`, `warnings`) — great quick check right after stopping capture; use `net_diagnose_capture()` for the full per-host + `bundled_tls_candidates` breakdown.
+   - `get_tls_flows()` returns raw plaintext TLS records with `captured_bytes` and `truncated_at`; adjust `max_tls_bytes` (up to `65536`) via `trace_set_config(max_tls_bytes=65536)` when large bodies are truncated.
 
 ### Phase B — Explicit Escalation Only When Diagnostics Flag Blind Spots
 Read `warnings` from `net_diagnose_capture()` and act on the exact evidence:
@@ -83,10 +84,13 @@ Read `warnings` from `net_diagnose_capture()` and act on the exact evidence:
   `get_java_trace()`.
 - **Batch Native Multi-`.so` Inline Hooks (up to 512 slots, ARM64 & 32-bit ARM/Thumb-2)**:
   `trace_add_hook(hooks=[{"so_name": "liba.so", "offsets": ["0x1000", "0x2000"], "max_hits": 5}, {"so_name": "libb.so", "symbols": ["foo", "bar"], "max_hits": 5}])`
+  - Supports `arg_count` up to `10` (ARM64 `x0..x9`, so `arg_count=9` captures `x8` indirect-result/output pointers) and synchronous `dump_mem_bytes` up to `4096` bytes across all pointer args (`arg_ptr_mask` auto-defaults to `(1<<arg_count)-1` when omitted) + `ret_mem`.
+  - For inner-loop or mid-function hooks, use `mode="entry_only"` (zero-stack-leak tail-jump preserving exact `SP`, `LR`, `NZCV`, `x0..x15`, `q0..q31`) combined with `sample_rate=N` or `count_only=true`.
+  - Duplicate `(so_name, offset/symbol)` hooks replace the existing rule cleanly and report `replaced_hook_ids` + `warnings` (only one inline hook occupies a given address).
   - On 32-bit ARM (`armeabi-v7a`), symbol hooks preserve the Thumb bit automatically; for
     raw Thumb offsets, passing an odd offset (e.g. `0x1235`) explicitly selects Thumb mode.
   - Always set a reasonable `max_hits` (e.g. `3..20`) on hot functions to avoid log spam.
-  - Read via `get_records(channel="native")`, `get_call_tree()`, `slice_algo_trace()`.
+  - Read via `get_records(channel="native", hook_id=7)` (JSONL stores `hook_id` as an integer — prefer the `hook_id` param over raw `contains`), `get_call_tree()`, `slice_algo_trace()`.
 
 ### Phase D — Hybrid Static + Dynamic Analysis (Zero Manual JADX / IDA GUI!)
 When you need to understand obfuscated logic, locate unexported `.so` offsets, find

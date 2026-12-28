@@ -191,7 +191,9 @@ def check_mcp_health(port: int = DEFAULT_PORT, timeout: float = 1.2) -> Optional
     return None
 
 
-def forward_mcp_port(serial: str, local_port: int = DEFAULT_PORT) -> Optional[Dict[str, Any]]:
+def forward_mcp_port(
+    serial: str, local_port: int = DEFAULT_PORT, health_timeout: float = 2.0
+) -> Optional[Dict[str, Any]]:
     adb = find_adb()
     if not adb:
         return None
@@ -201,7 +203,7 @@ def forward_mcp_port(serial: str, local_port: int = DEFAULT_PORT) -> Optional[Di
             timeout=5.0,
         )
         if rc == 0:
-            health = check_mcp_health(local_port, timeout=1.5)
+            health = check_mcp_health(local_port, timeout=health_timeout)
             if health:
                 return health
     return None
@@ -243,7 +245,7 @@ def maybe_refresh_live_schema(port: int = DEFAULT_PORT) -> None:
             headers={"Content-Type": "application/json"},
         )
         with _NO_PROXY_OPENER.open(req, timeout=4.0) as resp:
-            d = json.loads(resp.read().decode("utf-8"))
+            d = json.loads(resp.read().decode("utf-8", errors="replace"))
             tools = d.get("result", {}).get("tools")
             if isinstance(tools, list) and tools:
                 _CACHED_DEVICE_TOOLS = tools
@@ -347,7 +349,7 @@ def tool_emulator_start(args: Dict[str, Any]) -> Dict[str, Any]:
     # Check if an online adb device (e.g. USB Pixel 2) just needs port forwarding.
     serial = pick_active_serial()
     if serial:
-        health = forward_mcp_port(serial, DEFAULT_PORT)
+        health = forward_mcp_port(serial, DEFAULT_PORT, health_timeout=2.5)
         if health:
             maybe_refresh_live_schema(DEFAULT_PORT)
             kind = "emulator" if is_emulator_serial(serial) else "physical"
@@ -364,6 +366,14 @@ def tool_emulator_start(args: Dict[str, Any]) -> Dict[str, Any]:
             if kind == "emulator":
                 out["reminder"] = "MANDATORY: Call emulator_stop() once you finish using the emulator so it is not left running in the background."
             return out
+        if not is_emulator_serial(serial):
+            return {
+                "ok": False,
+                "device_kind": "physical",
+                "serial": serial,
+                "error": f"Physical device '{serial}' is connected via adb, but trace_mcpd is not responding on port 60149/60148.",
+                "hint": "Check USB connection / wait for boot, or run emulator_status(). (AVD emulator start skipped because a physical phone is attached.)",
+            }
 
     adb = find_adb()
     emu = find_emulator()
@@ -514,7 +524,9 @@ def tool_emulator_devices(args: Dict[str, Any]) -> Dict[str, Any]:
         health = forward_mcp_port(select_serial, DEFAULT_PORT)
     else:
         pick_active_serial(devices)
-        health = check_mcp_health(DEFAULT_PORT, timeout=1.0)
+        health = check_mcp_health(DEFAULT_PORT, timeout=1.5)
+        if not health and _ACTIVE_SERIAL:
+            health = forward_mcp_port(_ACTIVE_SERIAL, DEFAULT_PORT, health_timeout=2.0)
 
     return {
         "ok": True,
@@ -980,16 +992,49 @@ HOST_DISPATCH = {
 
 def ensure_device_ready(auto_start: bool = AUTO_START) -> Tuple[bool, str]:
     # 1. Fast path: already connected & healthy (~2ms).
-    if check_mcp_health(DEFAULT_PORT, timeout=1.0):
+    if check_mcp_health(DEFAULT_PORT, timeout=1.5):
         return True, ""
 
-    # 2. Self-heal adb forward if a booted device/emulator is online.
-    serial = pick_active_serial()
+    # 2. Self-heal adb forward if a booted physical device or emulator is online.
+    devices = list_adb_devices()
+    serial = pick_active_serial(devices)
     if serial:
-        if forward_mcp_port(serial, DEFAULT_PORT):
-            return True, ""
+        is_phys = not is_emulator_serial(serial)
+        for attempt in range(2):
+            if forward_mcp_port(serial, DEFAULT_PORT, health_timeout=2.5):
+                return True, ""
+            if attempt == 0:
+                time.sleep(0.5)
+        if is_phys:
+            # Never fall through to AVD auto-wake / "AVD not installed" when a physical phone is connected!
+            return (
+                False,
+                f"Physical TraceAOSP device '{serial}' is connected via adb, but trace_mcpd did not respond on port {DEFAULT_PORT} (it may be busy or restarting). Retry or call emulator_status().",
+            )
 
-    # 3. Auto-Wake: if emulator is powered off and AVD is installed, boot it automatically!
+    # 2b. Guard against transient USB/ADB hiccups on a physical phone (offline / unauthorized / reconnecting).
+    phys_any = [d for d in devices if not is_emulator_serial(d.get("serial"))]
+    prev_was_phys = bool(_ACTIVE_SERIAL and not is_emulator_serial(_ACTIVE_SERIAL))
+    if phys_any or prev_was_phys:
+        time.sleep(1.0)
+        devices2 = list_adb_devices()
+        serial2 = pick_active_serial(devices2)
+        if serial2 and not is_emulator_serial(serial2):
+            if forward_mcp_port(serial2, DEFAULT_PORT, health_timeout=2.5):
+                return True, ""
+            return (
+                False,
+                f"Physical TraceAOSP device '{serial2}' is connected via adb, but trace_mcpd did not respond on port {DEFAULT_PORT}. Retry or call emulator_status().",
+            )
+        phys_any2 = [d for d in devices2 if not is_emulator_serial(d.get("serial"))]
+        if phys_any2:
+            d0 = phys_any2[0]
+            return (
+                False,
+                f"Physical device '{d0.get('serial')}' is currently in adb state '{d0.get('state')}' (not ready). Check USB connection or unlock/authorize the phone, then retry.",
+            )
+
+    # 3. Auto-Wake: if no physical device is attached and emulator is powered off, boot AVD if installed!
     if auto_start:
         avd_cfg, sys_img = avd_paths(DEFAULT_AVD)
         if avd_cfg.is_file() and sys_img and sys_img.is_file():
@@ -998,14 +1043,19 @@ def ensure_device_ready(auto_start: bool = AUTO_START) -> Tuple[bool, str]:
             if res.get("ok"):
                 return True, ""
             return False, f"Auto-wake of AVD '{DEFAULT_AVD}' failed: {res.get('error', 'unknown error')}"
+        if prev_was_phys:
+            return (
+                False,
+                f"Previously active physical device '{_ACTIVE_SERIAL}' is no longer visible via adb and no local AVD is installed. Reconnect USB or run emulator_devices().",
+            )
         return (
             False,
-            f"TraceAOSP AVD '{DEFAULT_AVD}' is not installed yet. Call emulator_install_release() first, then emulator_start().",
+            f"No TraceAOSP physical device is connected via adb and AVD '{DEFAULT_AVD}' is not installed yet. Connect a TraceAOSP phone via USB, or call emulator_install_release() + emulator_start().",
         )
 
     return (
         False,
-        f"TraceAOSP device MCP is unreachable on 127.0.0.1:{DEFAULT_PORT}. Call emulator_start() first.",
+        f"TraceAOSP device MCP is unreachable on 127.0.0.1:{DEFAULT_PORT}. Call emulator_status() or emulator_start() first.",
     )
 
 
@@ -1032,7 +1082,7 @@ def forward_device_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, 
     )
     try:
         with _NO_PROXY_OPENER.open(req, timeout=120.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
             if "result" in data:
                 return data["result"]
             if "error" in data:
@@ -1100,7 +1150,7 @@ def handle_rpc(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             "result": {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "trace_android", "version": "1.2.0-bridge"},
+                "serverInfo": {"name": "trace_android", "version": "1.3.0-bridge"},
                 "instructions": build_instructions(),
             },
         }
