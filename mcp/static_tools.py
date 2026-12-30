@@ -17,9 +17,13 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import urllib.parse
+import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _find_jadx() -> Optional[str]:
@@ -787,11 +791,78 @@ def tool_static_so_inspect(args: Dict[str, Any], sdk_root: Optional[Path]) -> Di
 # ======================== Host Artifact Puller ========================
 
 
+def _http_pull_trace_path(
+    mcp_port: int,
+    remote_path: str,
+    local_dst: Path,
+    start_line: Optional[int] = None,
+    end_line: Optional[int] = None,
+    tail_lines: Optional[int] = None,
+) -> Tuple[List[str], Optional[str]]:
+    """Fallback artifact pull over localhost trace_mcpd /fs/list + /fs/read (root-privileged,
+    strictly restricted to /data/local/trace_aosp/) when adb pull hits app-owned 0700 subdirs."""
+    if not remote_path.startswith("/data/local/trace_aosp"):
+        return [], "HTTP fallback only applies to /data/local/trace_aosp paths"
+
+    base_url = f"http://127.0.0.1:{mcp_port}"
+    has_slice = (start_line is not None) or (end_line is not None) or (tail_lines is not None)
+
+    if has_slice:
+        q: Dict[str, Any] = {"path": remote_path}
+        if tail_lines is not None:
+            q["tail_lines"] = max(1, int(tail_lines))
+        else:
+            if start_line is not None:
+                q["start_line"] = max(1, int(start_line))
+            if end_line is not None:
+                q["end_line"] = max(1, int(end_line))
+        url = f"{base_url}/fs/read?{urllib.parse.urlencode(q)}"
+        try:
+            with _NO_PROXY_OPENER.open(url, timeout=180.0) as resp:
+                data = resp.read()
+            local_dst.parent.mkdir(parents=True, exist_ok=True)
+            local_dst.write_bytes(data)
+            return [str(local_dst)], None
+        except Exception as exc:
+            return [], f"HTTP fallback read {remote_path} failed: {exc}"
+
+    list_url = f"{base_url}/fs/list?{urllib.parse.urlencode({'path': remote_path})}"
+    try:
+        with _NO_PROXY_OPENER.open(list_url, timeout=30.0) as resp:
+            meta = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        return [], f"HTTP fallback list {remote_path} failed: {exc}"
+
+    if not meta.get("ok"):
+        return [], f"HTTP fallback list {remote_path} failed: {meta.get('error', 'unknown')}"
+
+    entries = meta.get("entries") or []
+    is_dir = meta.get("type") == "dir"
+    pulled_files: List[str] = []
+    for ent in entries:
+        epath = ent.get("path")
+        erel = ent.get("rel") or Path(epath).name
+        if not epath:
+            continue
+        target_local = (local_dst / erel) if is_dir else local_dst
+        read_url = f"{base_url}/fs/read?{urllib.parse.urlencode({'path': epath})}"
+        try:
+            with _NO_PROXY_OPENER.open(read_url, timeout=180.0) as resp:
+                data = resp.read()
+            target_local.parent.mkdir(parents=True, exist_ok=True)
+            target_local.write_bytes(data)
+            pulled_files.append(str(target_local))
+        except Exception as exc:
+            return pulled_files, f"HTTP fallback read {epath} failed: {exc}"
+    return pulled_files, None
+
+
 def tool_emulator_pull_artifacts(
     args: Dict[str, Any],
     adb: Optional[str],
     serial: Optional[str],
     active_session: Optional[str],
+    mcp_port: int = 60149,
 ) -> Dict[str, Any]:
     if not adb or not serial:
         return {"ok": False, "error": "No online adb device/emulator found."}
@@ -810,6 +881,7 @@ def tool_emulator_pull_artifacts(
     pulled: List[str] = []
     extracted_sos: List[str] = []
     errors: List[str] = []
+    used_http_fallback = False
 
     if package:
         rc, out, err = _run([adb, "-s", serial, "shell", "pm", "path", package], timeout=15.0)
@@ -847,11 +919,17 @@ def tool_emulator_pull_artifacts(
             dumps_local = dest_dir / "session_dumps"
             dumps_local.mkdir(parents=True, exist_ok=True)
             for sub in ("dumps", "net"):
-                prc, _, _ = _run([adb, "-s", serial, "pull", f"{sdir}/{sub}", str(dumps_local)], timeout=180.0)
-                if prc == 0:
+                rsub = f"{sdir}/{sub}"
+                prc, _, _ = _run([adb, "-s", serial, "pull", rsub, str(dumps_local)], timeout=180.0)
+                if prc == 0 and (dumps_local / sub).exists():
                     for p in sorted((dumps_local / sub).rglob("*")):
                         if p.is_file():
                             pulled.append(str(p))
+                elif rsub.startswith("/data/local/trace_aosp"):
+                    hpulled, _ = _http_pull_trace_path(mcp_port, rsub, dumps_local / sub)
+                    if hpulled:
+                        used_http_fallback = True
+                        pulled.extend(hpulled)
 
     if remote_path:
         start_line = args.get("start_line")
@@ -875,6 +953,8 @@ def tool_emulator_pull_artifacts(
                     shell_cmd = f"tail -n +{s} {safe_rpath}"
                     suffix = f".L{s}-end"
             local_dst = dest_dir / (Path(remote_path).name + suffix)
+            adb_ok = False
+            adb_err = ""
             try:
                 proc = subprocess.run(
                     [adb, "-s", serial, "exec-out", "sh", "-c", shell_cmd],
@@ -882,18 +962,31 @@ def tool_emulator_pull_artifacts(
                     stderr=subprocess.PIPE,
                     timeout=180.0,
                 )
-                if proc.returncode == 0:
+                if proc.returncode == 0 and (proc.stdout or not proc.stderr):
                     local_dst.write_bytes(proc.stdout)
                     pulled.append(str(local_dst))
+                    adb_ok = True
                 else:
-                    errors.append(
-                        f"incremental pull {remote_path} failed: {proc.stderr.decode('utf-8', errors='replace').strip()}"
-                    )
+                    adb_err = proc.stderr.decode("utf-8", errors="replace").strip()
             except Exception as exc:
-                errors.append(f"incremental pull {remote_path} failed: {exc}")
+                adb_err = str(exc)
+
+            if not adb_ok:
+                if remote_path.startswith("/data/local/trace_aosp"):
+                    hpulled, herr = _http_pull_trace_path(
+                        mcp_port, remote_path, local_dst,
+                        start_line=start_line, end_line=end_line, tail_lines=tail_lines,
+                    )
+                    if hpulled:
+                        used_http_fallback = True
+                        pulled.extend(hpulled)
+                    else:
+                        errors.append(f"incremental pull {remote_path} failed: {adb_err}; {herr}")
+                else:
+                    errors.append(f"incremental pull {remote_path} failed: {adb_err}")
         else:
             local_dst = dest_dir / Path(remote_path).name
-            prc, _, perr = _run([adb, "-s", serial, "pull", remote_path, str(local_dst)], timeout=180.0)
+            prc, pout, perr = _run([adb, "-s", serial, "pull", remote_path, str(local_dst)], timeout=180.0)
             if prc == 0:
                 if local_dst.is_dir():
                     for p in sorted(local_dst.rglob("*")):
@@ -901,8 +994,16 @@ def tool_emulator_pull_artifacts(
                             pulled.append(str(p))
                 elif local_dst.is_file():
                     pulled.append(str(local_dst))
+            elif remote_path.startswith("/data/local/trace_aosp"):
+                hpulled, herr = _http_pull_trace_path(mcp_port, remote_path, local_dst)
+                if hpulled:
+                    used_http_fallback = True
+                    pulled.extend(hpulled)
+                else:
+                    adb_msg = (perr or pout).strip()
+                    errors.append(f"pull {remote_path} failed: {adb_msg}; {herr}")
             else:
-                errors.append(f"pull {remote_path} failed: {perr.strip()}")
+                errors.append(f"pull {remote_path} failed: {(perr or pout).strip()}")
 
     if not package and not pull_session and not remote_path:
         return {
@@ -910,7 +1011,7 @@ def tool_emulator_pull_artifacts(
             "error": "Specify at least one of: 'package', 'session_dumps=true', or 'remote_path'.",
         }
 
-    return {
+    out_res: Dict[str, Any] = {
         "ok": len(pulled) > 0 or not errors,
         "serial": serial,
         "dest_dir": str(dest_dir),
@@ -924,6 +1025,9 @@ def tool_emulator_pull_artifacts(
             "procedure_pseudo_code) if available, or use static_dex_search / static_dex_decompile / static_so_inspect."
         ),
     }
+    if used_http_fallback:
+        out_res["transport"] = "trace_mcpd_http_fallback"
+    return out_res
 
 
 STATIC_HOST_TOOLS: List[Dict[str, Any]] = [

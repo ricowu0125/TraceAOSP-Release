@@ -1,6 +1,6 @@
 {
-  "source_version": "1.3.0",
   "instructions": "TraceAOSP is an on-device in-core Android tracing, phone control, packet capture, One-Click New Device ('一键新机'), & reverse-engineering MCP server (zero Frida, zero root, zero Magisk, zero /system remount).\nSession logs live under /data/local/trace_aosp/sessions/<sid>/:\n  - modules.jsonl: loaded .so libraries (so_name, path, base, load_bias, size), passively detected bundled TLS symbols (bundled_tls_detected), opt-in bundled TLS hooks (tls_hook_armed), & dex_dump entries\n  - jni_map.jsonl: auto-captured ART RegisterNatives (class, method, sig -> so_name + offset)\n  - java/trace_pid_<pid>.jsonl: hooked Java class/method enter/leave (this, args, ret, exception, java_bt, override)\n  - native/trace_pid_<pid>.jsonl: hooked native .so function enter/leave (args x0..x9, ret, arg0..9_pre/post up to 4096B, bt; hook_id is an integer)\n  - net/tls_flows.jsonl: system BoringSSL AND auto-hooked bundled TLS plaintext SSL_read/SSL_write up to max_tls_bytes (65536B, pinning-proof, HTTP/1.x + HTTP/2, correlated by origin_call_id)\n  - net/packets.jsonl & net/capture_*.pcap: raw AF_PACKET network capture (TCP/UDP/DNS/HTTP/TLS-SNI/QUIC + DNS-IP resolved_host + UID/package)\n  - dumps/dex/, dumps/screen_*.png, dumps/*.bin: unpacked DEX, screenshots, and .so memory dumps\nCross-channel correlation keys: pid, tid, seq (per-PID monotonic), call_id, parent_call_id, origin_call_id.\nRecommended autonomous reverse-engineering workflow:\n  1. Start with passive capture: trace_set_config(target_package/target_apk/target_pid, profile='light' or 'network') (auto_hook_bundled_tls=false by default: zero inline modification of third-party .so) + net_pcap_start(target_package=...).\n  2. Call app_launch(package) (automatically reuses active session if already configured for that package), then inspect/drive the phone with device_interactive_elements (zero-conflict Accessibility daemon: ~5-40ms, multi-window, live video safe, never suppresses user AccessibilityServices, returns actions/tree_path/selector_hint/element_id), device_interact (native AccessibilityNodeInfo.performAction by element_id or selector), device_screenshot, device_ui_tree, device_tap, device_swipe, device_input_text, device_keyevent.\n  3. Inspect network traffic via net_get_http_flows (decodes HTTP/1.x AND HTTP/2 HPACK/Huffman + returns capture diagnostics), net_pcap_stop (returns compact diagnostics with undecrypted_tcp_hosts, truncated_tls_records, and warnings), net_diagnose_capture (full per-host breakdown & bundled_tls_candidates), get_tls_flows (reports captured_bytes & truncated_at), and net_get_packets.\n  4. Only when diagnostics flag blind spots, escalate explicitly using Hook/Trace/Network controls: net_set_quic_block(enabled=true, target_package=...) for QUIC_BYPASS; trace_set_config(auto_hook_bundled_tls=true) or targeted trace_add_hook / trace_add_java_hook for BUNDLED_TLS_NOT_HOOKED / UNDECRYPTED_TLS_TRAFFIC.\n  5. Hook Java classes/methods live via trace_add_java_hook(class_name='com.foo.SignUtil', method_name='sign' | methods[] | batch hooks[]) (up to 256 rules; supports args/ret/backtrace + return override).\n  6. Call list_modules(pid), list_jni_natives(), and read_memory(pid, so_name, offset, disasm=true) to discover .so base addresses, JNI offsets, and ARM64/ARM32/Thumb-2 assembly.\n  7. Hook one or many native .so functions live via trace_add_hook(so_name='libtarget.so', offset/offsets[]/symbol/symbols[]/address+pid | batch hooks[] across multiple .so files, up to 512 slots; arg_count up to 10 incl. x8, dump_mem_bytes up to 4096, sample_rate/count_only; supports ARM64, 32-bit ARM/Thumb-2, & x86_64) — hot-arms live in ~150ms. Use mode='entry_only' for zero-stack-leak mid-function/loop hooks, or mode='asm_trace' for zero-ptrace ARM64 & ARM32/Thumb-2 per-instruction assembly execution trace (read via get_asm_trace()).\n  8. Optionally use trace_set_gate('open'/'close') around a UI action (e.g. device_tap) to isolate only that action.\n  9. Use get_java_trace, get_records, get_call_tree (unified Java+Native), search_all, and slice_algo_trace (Java+Native+TLS) to trace from network sink back to crypto/signing inputs.\n  10. For MITM proxy capture without root: call net_add_ca_cert(pem) + device_set_proxy(host_port='ip:port').\n  11. For One-Click New Device ('一键新机'): call device_profile_list_presets(), device_new_identity(preset='random'|'pixel5'|'xiaomi_mi11'|..., region='CN'|'US'|..., clean_packages=[...]|clean_mode='all_third_party', save_as='device_a', reboot=true), device_profile_get(), device_profile_manage(action='load'|'save'|'list'|'delete'), or device_profile_reset() — changes apply from early init across /dev/__properties__, bionic libc (native props, uname, /proc/cpuinfo, boot_id, MAC), and Android framework (Build, SSAID, MediaDrm Widevine ID, Telephony, Wi-Fi/BT, non-mock GPS) without reinstalling the OS or APKs.\n",
+  "source_version": "1.3.0",
   "tools": [
     {
       "description": "Return Android device version, ABI, build fingerprint, gate status, and active TraceAOSP session.",
@@ -366,7 +366,7 @@
       "name": "trace_remove_hook"
     },
     {
-      "description": "List all configured native hooks in /data/local/trace_aosp/config.json.",
+      "description": "List all configured native hooks in /data/local/trace_aosp/config.json enriched with live runtime status from the active session (hits_logged, exhausted, armed_pids, alive_pids, failed_reasons).",
       "inputSchema": {
         "properties": {},
         "type": "object"
@@ -452,7 +452,7 @@
       "name": "trace_remove_java_hook"
     },
     {
-      "description": "List all configured Java class/method hooks in /data/local/trace_aosp/config.json.",
+      "description": "List all configured Java class/method hooks in /data/local/trace_aosp/config.json enriched with live runtime status from the active session (hits_logged, exhausted, seen_pids, alive_pids, native_warning).",
       "inputSchema": {
         "properties": {},
         "type": "object"
@@ -460,7 +460,7 @@
       "name": "trace_list_java_hooks"
     },
     {
-      "description": "Read and filter captured ART Java method hook enter/leave records from <session>/java/trace_pid_<pid>.jsonl.",
+      "description": "Read and filter captured ART Java method hook enter/leave records from <session>/java/trace_pid_<pid>.jsonl (ordered chronologically by PID file mtime; supports hook_id, tail=true, start_line/end_line, and total_lines).",
       "inputSchema": {
         "properties": {
           "call_id": {
@@ -476,7 +476,15 @@
             "type": "string"
           },
           "cursor": {
-            "description": "0-based line offset for pagination (default 0)",
+            "description": "0-based line offset for pagination (default 0; alias: start_line)",
+            "type": "integer"
+          },
+          "end_line": {
+            "description": "Optional 0-based exclusive end line",
+            "type": "integer"
+          },
+          "hook_id": {
+            "description": "Optional Java hook_id filter",
             "type": "integer"
           },
           "limit": {
@@ -490,6 +498,14 @@
           "pid": {
             "description": "Optional PID filter (-1 for all PIDs)",
             "type": "integer"
+          },
+          "start_line": {
+            "description": "0-based inclusive start line (overrides cursor when set)",
+            "type": "integer"
+          },
+          "tail": {
+            "description": "If true, return the last 'limit' matching records from the end of the channel",
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -764,7 +780,7 @@
       "name": "net_get_packets"
     },
     {
-      "description": "Extract structured HTTP/1.x and HTTP/2 (RFC 7541 HPACK + Huffman decoded) requests & responses from system BoringSSL, auto-hooked bundled TLS libraries (net/tls_flows.jsonl), and cleartext packets (net/packets.jsonl), alongside capture blind-spot diagnostics (QUIC/undecrypted TCP:443 warnings).",
+      "description": "Extract structured HTTP/1.x and HTTP/2 (RFC 7541 HPACK + Huffman decoded) requests & responses from system BoringSSL, auto-hooked bundled TLS libraries (net/tls_flows.jsonl), and cleartext packets (net/packets.jsonl), alongside capture blind-spot diagnostics (QUIC/undecrypted TCP:443 warnings). Supports summary_only, fields projection, header_filter, and max_body_bytes to keep responses compact.",
       "inputSchema": {
         "properties": {
           "case_insensitive": {
@@ -775,12 +791,24 @@
             "description": "Optional substring filter on decoded headers or body",
             "type": "string"
           },
+          "fields": {
+            "description": "Optional list of http sub-fields to keep (e.g. ['method','host','path','status_code','headers','body_preview']); always preserves kind & http_version",
+            "type": "array"
+          },
+          "header_filter": {
+            "description": "Optional case-insensitive header name/substring allowlist (e.g. ['x-argus','x-gorgon','authorization','cookie']) to return only matching headers",
+            "type": "array"
+          },
           "host_filter": {
             "description": "Optional case-insensitive substring filter on Host / :authority / SNI",
             "type": "string"
           },
           "limit": {
             "description": "Max HTTP flows to return (default 50, max 200)",
+            "type": "integer"
+          },
+          "max_body_bytes": {
+            "description": "Max bytes of body_preview to include per flow (default 2048; 0 omits body_preview; -1 keeps full captured preview)",
             "type": "integer"
           },
           "path_filter": {
@@ -790,6 +818,10 @@
           "source": {
             "description": "Optional filter: 'all' (default) | 'tls' | 'pcap'",
             "type": "string"
+          },
+          "summary_only": {
+            "description": "If true, omit full headers and body_preview, returning compact method/host/path/status/sizes (if header_filter is also set, keeps only matching headers)",
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -797,19 +829,31 @@
       "name": "net_get_http_flows"
     },
     {
-      "description": "Capture the current Android phone screen as PNG, save to the active session dumps/ directory, and return it directly as an MCP image content block so the agent can visually inspect the UI.",
+      "description": "Capture the current Android phone screen as full-resolution PNG saved to the active session dumps/ directory, and optionally return a compact inline MCP image block (JPEG max_width=720 by default via Host Bridge to save context; set format='png' and max_width=0 for lossless full-res, or return_image=false for file path only).",
       "inputSchema": {
         "properties": {
           "display_id": {
             "description": "Optional display ID (default 0 / primary display)",
             "type": "integer"
           },
+          "format": {
+            "description": "Inline image format: 'jpeg' (default via bridge, ~25x smaller) | 'png' (lossless). Full lossless PNG is always saved on device.",
+            "type": "string"
+          },
           "label": {
             "description": "Optional filename label suffix, e.g. 'login_screen'",
             "type": "string"
           },
+          "max_width": {
+            "description": "Max pixel width for inline image (default 720 for jpeg, 0 = original resolution). Full resolution PNG is always saved on device.",
+            "type": "integer"
+          },
+          "quality": {
+            "description": "JPEG quality 30..95 when format='jpeg' (default 75)",
+            "type": "integer"
+          },
           "return_image": {
-            "description": "Include inline base64 PNG MCP image block (default true)",
+            "description": "Include inline base64 MCP image block (default true; set false to return only saved PNG path & dimensions)",
             "type": "boolean"
           }
         },
@@ -1090,7 +1134,7 @@
       "name": "get_summary"
     },
     {
-      "description": "Stream and paginate JSONL records from a trace channel (native | modules | jni_map | tls | packets | java) with substring/field filters and incremental line-range reads (start_line/cursor, end_line, tail=true).",
+      "description": "Stream and paginate JSONL records from a trace channel (native | modules | jni_map | tls | packets | java) with structured filters (type, hook_id, offset, so_name, tid, call_id, contains) and incremental line-range reads (start_line/cursor, end_line, tail=true). Multi-PID channels are ordered chronologically by file mtime.",
       "inputSchema": {
         "properties": {
           "call_id": {
@@ -1114,16 +1158,24 @@
             "type": "integer"
           },
           "hook_id": {
-            "description": "Optional hook_id filter for native channel (stored as integer in JSONL, e.g. 7; accepts int or numeric string — prefer this over contains)",
+            "description": "Optional hook_id filter for native/java channel (stored as integer in JSONL, e.g. 7; accepts int or numeric string — prefer this over contains)",
             "type": "integer"
           },
           "limit": {
             "description": "Max records to return (default 50, max 500)",
             "type": "integer"
           },
+          "offset": {
+            "description": "Optional function RVA offset filter (hex string like '0x87148' or integer)",
+            "type": "string"
+          },
           "pid": {
             "description": "Optional PID filter for per-PID channels",
             "type": "integer"
+          },
+          "so_name": {
+            "description": "Optional substring filter on so_name",
+            "type": "string"
           },
           "start_line": {
             "description": "0-based inclusive start line (overrides cursor when set)",
@@ -1132,6 +1184,14 @@
           "tail": {
             "description": "If true, return the last 'limit' matching records from the end of the channel",
             "type": "boolean"
+          },
+          "tid": {
+            "description": "Optional thread ID (tid) filter",
+            "type": "integer"
+          },
+          "type": {
+            "description": "Optional exact record type filter (e.g. 'native_enter', 'native_leave', 'hook_armed', 'hook_failed', 'hook_max_hits_reached', 'asm_trace_done', 'so_load')",
+            "type": "string"
           }
         },
         "required": [
@@ -1251,7 +1311,7 @@
             "type": "integer"
           },
           "so_filter": {
-            "description": "Optional .so basename substring filter",
+            "description": "Optional .so basename or offset substring filter (e.g. 'libsign.so' or '0x87148'; also guides auto-selection when file is omitted)",
             "type": "string"
           }
         },

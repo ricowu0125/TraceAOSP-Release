@@ -17,7 +17,9 @@ Why this bridge exists:
        tool while the emulator is closed (controlled by TRACEAOSP_AUTO_START=1).
 """
 
+import base64
 import hashlib
+import io
 import json
 import os
 import platform
@@ -57,6 +59,18 @@ _CACHED_DEVICE_TOOLS: Optional[List[Dict[str, Any]]] = None
 _CACHED_DEVICE_INSTRUCTIONS: str = ""
 _LIVE_SCHEMA_REFRESHED: bool = False
 _EMULATOR_STARTED_AVD: Optional[str] = None
+_REMINDER_SHOWN: bool = False
+
+
+def _maybe_add_reminder(out: Dict[str, Any]) -> None:
+    """Emit the emulator_stop lifecycle reminder at most once per bridge session."""
+    global _REMINDER_SHOWN
+    if not _REMINDER_SHOWN:
+        _REMINDER_SHOWN = True
+        out["reminder"] = (
+            "MANDATORY: Call emulator_stop() once you finish using the emulator "
+            "so it is not left running in the background."
+        )
 
 
 def log_err(msg: str) -> None:
@@ -343,7 +357,7 @@ def tool_emulator_start(args: Dict[str, Any]) -> Dict[str, Any]:
             "mcp_health": health,
         }
         if kind == "emulator":
-            out["reminder"] = "MANDATORY: Call emulator_stop() once you finish using the emulator so it is not left running in the background."
+            _maybe_add_reminder(out)
         return out
 
     # Check if an online adb device (e.g. USB Pixel 2) just needs port forwarding.
@@ -364,7 +378,7 @@ def tool_emulator_start(args: Dict[str, Any]) -> Dict[str, Any]:
                 "mcp_health": health,
             }
             if kind == "emulator":
-                out["reminder"] = "MANDATORY: Call emulator_stop() once you finish using the emulator so it is not left running in the background."
+                _maybe_add_reminder(out)
             return out
         if not is_emulator_serial(serial):
             return {
@@ -449,7 +463,7 @@ def tool_emulator_start(args: Dict[str, Any]) -> Dict[str, Any]:
         }
 
     maybe_refresh_live_schema(DEFAULT_PORT)
-    return {
+    res_boot: Dict[str, Any] = {
         "ok": True,
         "already_running": False,
         "avd_name": avd_name,
@@ -457,12 +471,14 @@ def tool_emulator_start(args: Dict[str, Any]) -> Dict[str, Any]:
         "serial": booted_serial,
         "local_port": DEFAULT_PORT,
         "mcp_health": health,
-        "reminder": "MANDATORY: Call emulator_stop() once you finish using the emulator so it is not left running in the background.",
     }
+    _maybe_add_reminder(res_boot)
+    return res_boot
 
 
 def tool_emulator_stop(args: Dict[str, Any]) -> Dict[str, Any]:
-    global _EMULATOR_STARTED_AVD
+    global _EMULATOR_STARTED_AVD, _REMINDER_SHOWN
+    _REMINDER_SHOWN = False
     adb = find_adb()
     avd_name = args.get("avd_name") or DEFAULT_AVD
     req_serial = args.get("serial")
@@ -964,6 +980,7 @@ def _handle_pull_artifacts(args: Dict[str, Any]) -> Dict[str, Any]:
         adb=find_adb(),
         serial=pick_active_serial(),
         active_session=health.get("active_session"),
+        mcp_port=DEFAULT_PORT,
     )
 
 
@@ -1162,6 +1179,120 @@ def _wait_for_device_reboot_and_reconnect(
     }
 
 
+def _transcode_inline_image(
+    png_bytes: bytes,
+    fmt: str,
+    max_width: int,
+    quality: int,
+) -> Optional[Tuple[bytes, str]]:
+    """Transcode/resize inline PNG screenshot on host (macOS `sips` or Pillow fallback) to keep
+    MCP image responses compact (~40-80 KB JPEG instead of 1.5-1.9 MB PNG)."""
+    fmt_l = fmt.lower()
+    if fmt_l == "jpg":
+        fmt_l = "jpeg"
+    if fmt_l not in ("jpeg", "png"):
+        fmt_l = "jpeg"
+    quality = max(30, min(95, quality))
+
+    # Fast path: macOS built-in `sips` (zero pip dependencies, ~25ms).
+    sips = shutil.which("sips")
+    if sips:
+        tmp_dir = tempfile.mkdtemp(prefix="traceaosp_shot_")
+        try:
+            src_p = Path(tmp_dir) / "in.png"
+            dst_ext = "jpg" if fmt_l == "jpeg" else "png"
+            dst_p = Path(tmp_dir) / f"out.{dst_ext}"
+            src_p.write_bytes(png_bytes)
+            cmd = [sips]
+            if max_width > 0:
+                cmd += ["--resampleWidth", str(max_width)]
+            if fmt_l == "jpeg":
+                cmd += ["-s", "format", "jpeg", "-s", "formatOptions", str(quality)]
+            else:
+                cmd += ["-s", "format", "png"]
+            cmd += [str(src_p), "--out", str(dst_p)]
+            rc, _, _ = run_cmd(cmd, timeout=10.0)
+            if rc == 0 and dst_p.is_file() and dst_p.stat().st_size > 0:
+                return dst_p.read_bytes(), f"image/{fmt_l}"
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # Portable fallback: Pillow (if installed in Python environment).
+    try:
+        from PIL import Image  # type: ignore
+
+        im = Image.open(io.BytesIO(png_bytes))
+        if max_width > 0 and im.width > max_width:
+            new_h = max(1, int(round(im.height * (max_width / float(im.width)))))
+            im = im.resize((max_width, new_h), Image.LANCZOS)
+        buf = io.BytesIO()
+        if fmt_l == "jpeg":
+            if im.mode != "RGB":
+                im = im.convert("RGB")
+            im.save(buf, format="JPEG", quality=quality, optimize=True)
+        else:
+            im.save(buf, format="PNG", optimize=True)
+        return buf.getvalue(), f"image/{fmt_l}"
+    except Exception:
+        return None
+
+
+def _optimize_screenshot_result(result: Dict[str, Any], arguments: Dict[str, Any]) -> None:
+    if not isinstance(result, dict) or result.get("isError"):
+        return
+    content = result.get("content")
+    if not isinstance(content, list) or len(content) < 2:
+        return
+    fmt_raw = arguments.get("format")
+    fmt = (str(fmt_raw).strip().lower() if fmt_raw else "jpeg")
+    if fmt == "jpg":
+        fmt = "jpeg"
+    if "max_width" in arguments and arguments.get("max_width") is not None:
+        max_width = int(arguments.get("max_width") or 0)
+    else:
+        max_width = 720 if fmt == "jpeg" else 0
+    quality = int(arguments.get("quality") or 75)
+
+    # If user explicitly asked for untouched full-res PNG, skip transcode.
+    if fmt == "png" and max_width <= 0:
+        return
+
+    img_block = None
+    txt_block = None
+    for blk in content:
+        if isinstance(blk, dict):
+            if blk.get("type") == "image" and blk.get("data"):
+                img_block = blk
+            elif blk.get("type") == "text" and txt_block is None:
+                txt_block = blk
+    if not img_block:
+        return
+
+    try:
+        raw_png = base64.b64decode(img_block["data"])
+    except Exception:
+        return
+
+    out = _transcode_inline_image(raw_png, fmt=fmt, max_width=max_width, quality=quality)
+    if not out:
+        return
+    new_bytes, new_mime = out
+    img_block["mimeType"] = new_mime
+    img_block["data"] = base64.b64encode(new_bytes).decode("ascii")
+
+    if txt_block:
+        try:
+            meta = json.loads(txt_block.get("text", "{}"))
+            if isinstance(meta, dict):
+                meta["inline_format"] = new_mime
+                meta["inline_bytes"] = len(new_bytes)
+                if max_width > 0:
+                    meta["inline_max_width"] = max_width
+                txt_block["text"] = json.dumps(meta, ensure_ascii=False)
+        except Exception:
+            pass
+
+
 def forward_device_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
     ready, err = ensure_device_ready(auto_start=AUTO_START)
     if not ready:
@@ -1189,6 +1320,8 @@ def forward_device_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, 
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
             if "result" in data:
                 result = data["result"]
+                if name == "device_screenshot":
+                    _optimize_screenshot_result(result, arguments)
                 if (
                     name in _REBOOT_PROFILE_TOOLS
                     and arguments.get("wait_for_boot", True) is not False

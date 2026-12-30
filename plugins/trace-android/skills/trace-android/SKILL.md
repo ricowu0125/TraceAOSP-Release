@@ -58,7 +58,8 @@ Always follow this clean, generalizable pipeline so you never interfere with unk
      native `AccessibilityNodeInfo.performAction(...)` directly, or combine `device_screenshot()`
      + `device_tap` / `device_swipe` / `device_input_text` / `device_keyevent`.
 3. Inspect captured HTTP/HTTPS traffic & check blind spots:
-   - `net_get_http_flows()` (decodes HTTP/1.x + HTTP/2 HPACK/Huffman + gzip/deflate; binary protobuf/zstd bodies are UTF-8 safe)
+   - `net_get_http_flows()` (decodes HTTP/1.x + HTTP/2 HPACK/Huffman + gzip/deflate; binary protobuf/zstd bodies are UTF-8 safe). For large captures, use `summary_only=true`, `header_filter=["x-argus","authorization"]`, `fields=[...]`, or `max_body_bytes=0` to avoid response overflow.
+   - `device_screenshot()` saves full-resolution PNG on device and returns a compact JPEG (`max_width=720`) inline by default; pass `return_image=false` for path-only or `format="png", max_width=0` for lossless full-res.
    - `net_pcap_stop()` automatically returns compact capture `diagnostics` (`quic_packets`, `undecrypted_tcp_hosts`, `truncated_tls_records`, `warnings`) — great quick check right after stopping capture; use `net_diagnose_capture()` for the full per-host + `bundled_tls_candidates` breakdown.
    - `get_tls_flows()` reads across auto-rotated `net/tls_flows*.jsonl` (capped at `max_tls_log_mb=64` MB by default via `trace_set_config`) with `captured_bytes`, `truncated_at`, and incremental line-range pagination (`start_line`, `end_line`, `tail=true`); adjust `max_tls_bytes` (up to `65536`) when large bodies are truncated, or pull a slice quickly via `emulator_pull_artifacts(remote_path=..., start_line=..., end_line=...)` / `tail_lines=...`.
 
@@ -85,12 +86,13 @@ Read `warnings` from `net_diagnose_capture()` and act on the exact evidence:
 - **Batch Native Multi-`.so` Inline Hooks (up to 512 slots, ARM64 & 32-bit ARM/Thumb-2)**:
   `trace_add_hook(hooks=[{"so_name": "liba.so", "offsets": ["0x1000", "0x2000"], "max_hits": 5}, {"so_name": "libb.so", "symbols": ["foo", "bar"], "max_hits": 5}])`
   - Supports `arg_count` up to `10` (ARM64 `x0..x9`, so `arg_count=9` captures `x8` indirect-result/output pointers), synchronous `dump_mem_bytes` up to `65536` bytes (`arg_ptr_mask` auto-defaults to `(1<<arg_count)-1` when omitted) + per-arg sizing via `dump_mem_bytes_per_arg=[64, 65536]` (or `{"1": 65536}`) + `ret_mem`, and synchronous pointer-following via `follow_ptrs=[{"arg": 0, "offset": 16, "bytes": 1024, "len_offset": 12}]` (emits `ptr_dumps[]` directly inside the hook callback — zero `SIGSTOP` or `asm_trace` slowdown needed for struct descriptors).
-  - For inner-loop or mid-function hooks, use `mode="entry_only"` (zero-stack-leak tail-jump preserving exact `SP`, `LR`, `NZCV`, `x0..x15`, `q0..q31`) combined with `sample_rate=N` or `count_only=true`.
-  - Duplicate `(so_name, offset/symbol)` hooks replace the existing rule cleanly and report `replaced_hook_ids` + `warnings` (only one inline hook occupies a given address).
+  - For inner-loop or mid-function hooks (even 64+ simultaneous mid-function probes in one OLLVM-flattened function), use `mode="entry_only"` (zero-register-clobber — preserves `x0..x30`, including `x16`/`x17`, `SP`, `LR`, `NZCV`, `q0..q31` via dedicated near trampolines) combined with `sample_rate=N` or `count_only=true`.
+  - Duplicate `(so_name, offset/symbol)` native hooks and duplicate `(class_name, method_name, signature)` Java hooks replace the existing rule cleanly (resetting `max_hits`), returning `replaced: true`, `replaced_hook_ids`, and `warnings`.
+  - Inspect live hook status anytime via `trace_list_hooks()` / `trace_list_java_hooks()` (`status`, `hits_logged`, `exhausted`, `armed_pids`, `alive_pids`, `failed_reasons`); when a hook hits `max_hits`, a one-time `hook_max_hits_reached` event is also logged.
   - On 32-bit ARM (`armeabi-v7a`), symbol hooks preserve the Thumb bit automatically; for
     raw Thumb offsets, passing an odd offset (e.g. `0x1235`) explicitly selects Thumb mode.
-  - Always set a reasonable `max_hits` (e.g. `3..20`) on hot functions to avoid log spam.
-  - Read via `get_records(channel="native", hook_id=7)` (JSONL stores `hook_id` as an integer — prefer the `hook_id` param over raw `contains`), `get_call_tree()`, `slice_algo_trace()`.
+  - Always set a reasonable `max_hits` (e.g. `3..20`) on hot/PLT functions to avoid log spam or ANR.
+  - Read via `get_records(channel="native", type="native_enter", hook_id=7, offset="0x87148", tail=true)` or `get_java_trace(hook_id=1, tail=true)` (multi-PID files ordered chronologically by mtime), `get_call_tree()`, `slice_algo_trace()`.
 
 ### Phase D — Hybrid Static + Dynamic Analysis (Zero Manual JADX / IDA GUI!)
 When you need to understand obfuscated logic, locate unexported `.so` offsets, find
