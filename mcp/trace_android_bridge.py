@@ -1121,8 +1121,52 @@ def _wait_for_device_reboot_and_reconnect(
     # Phase 2: Wait for adb online + sys.boot_completed=1 + trace_mcpd health.
     deadline = start + timeout_sec
     last_err = "timed out waiting for device reboot"
+    did_cold_restart = False
     while time.monotonic() < deadline:
         time.sleep(1.5)
+        # On Android Emulator (QEMU), warm `svc power reboot` / `adb reboot` can occasionally hang
+        # inside QEMU reset. If still not booted after 35s, perform a clean cold QEMU restart.
+        if (
+            not did_cold_restart
+            and is_emulator_serial(target_serial)
+            and (time.monotonic() - start) >= 35.0
+        ):
+            did_cold_restart = True
+            log_err(f"Emulator '{target_serial}' warm reboot stalled after 35s; performing clean cold restart...")
+            tool_emulator_stop({"serial": target_serial, "avd_name": DEFAULT_AVD})
+            boot_res = tool_emulator_start({"avd_name": DEFAULT_AVD, "wait_seconds": 90})
+            if boot_res.get("ok"):
+                cur_serial = boot_res.get("serial") or target_serial
+                props: Dict[str, str] = {}
+                for k in (
+                    "ro.product.brand",
+                    "ro.product.manufacturer",
+                    "ro.product.model",
+                    "ro.product.device",
+                    "ro.build.fingerprint",
+                    "ro.serialno",
+                    "ro.build.tags",
+                    "ro.build.type",
+                    "persist.sys.timezone",
+                    "persist.sys.locale",
+                ):
+                    prc, pout, _ = run_cmd(
+                        [adb, "-s", cur_serial, "shell", "getprop", k],
+                        timeout=3.0,
+                    )
+                    if prc == 0:
+                        props[k] = pout.strip()
+                return {
+                    "reboot_completed": True,
+                    "saw_reboot_transition": True,
+                    "used_cold_emulator_restart": True,
+                    "boot_elapsed_sec": round(time.monotonic() - start, 1),
+                    "serial": cur_serial,
+                    "post_boot_live_props": props,
+                }
+            last_err = f"cold emulator restart failed: {boot_res.get('error', 'unknown')}"
+            break
+
         devices = list_adb_devices()
         online = [d["serial"] for d in devices if d.get("state") == "device"]
         cur_serial = None
