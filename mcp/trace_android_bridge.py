@@ -19,12 +19,14 @@ Why this bridge exists:
 
 import base64
 import hashlib
+import http.client
 import io
 import json
 import os
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -133,6 +135,59 @@ def run_cmd(
         return 127, "", str(e)
 
 
+_TRANSIENT_ADB_ERRORS = (
+    "error: closed",
+    "device offline",
+    "protocol fault",
+    "connection reset",
+    "cannot connect to daemon",
+    "broken pipe",
+    "transport closed",
+    "closed\n",
+)
+
+
+def _is_transient_adb_error(rc: int, out: str, err: str) -> bool:
+    """Detect transient adb transport drops (e.g. `error: closed` immediately after `adb root`
+    restarts adbd on the emulator/device)."""
+    if rc == 0:
+        return False
+    combined = ((err or "") + "\n" + (out or "")).strip().lower()
+    if combined == "closed" or combined.endswith("error: closed"):
+        return True
+    return any(tok in combined for tok in _TRANSIENT_ADB_ERRORS)
+
+
+def run_adb_cmd(
+    adb: str,
+    adb_args: List[str],
+    serial: Optional[str] = None,
+    timeout: float = 30.0,
+    retries: int = 3,
+    wait_on_retry: bool = True,
+) -> Tuple[int, str, str]:
+    """Execute an adb command with automatic backoff + `adb wait-for-device` recovery when
+    transient transport drops (`error: closed`, `device offline`, `protocol fault`) occur."""
+    base_cmd = [adb] + (["-s", serial] if serial else [])
+    full_cmd = base_cmd + adb_args
+    attempts = max(1, int(retries))
+    last_rc, last_out, last_err = 1, "", ""
+    for attempt in range(attempts):
+        rc, out, err = run_cmd(full_cmd, timeout=timeout)
+        last_rc, last_out, last_err = rc, out, err
+        if rc == 0 or not _is_transient_adb_error(rc, out, err) or attempt + 1 >= attempts:
+            return rc, out, err
+        delay = 0.4 * (attempt + 1)
+        log_err(
+            f"Transient adb error on {' '.join(adb_args[:3])} (attempt {attempt + 1}/{attempts}): "
+            f"{(err or out).strip()!r}; waiting {delay:.1f}s and retrying..."
+        )
+        time.sleep(delay)
+        if wait_on_retry and serial:
+            run_cmd([adb, "-s", serial, "wait-for-device"], timeout=4.0)
+    return last_rc, last_out, last_err
+
+
 def avd_paths(avd_name: str) -> Tuple[Path, Optional[Path]]:
     avd_cfg = Path.home() / ".android" / "avd" / f"{avd_name}.avd" / "config.ini"
     sdk = find_sdk_root()
@@ -148,7 +203,7 @@ def list_adb_devices() -> List[Dict[str, str]]:
     adb = find_adb()
     if not adb:
         return []
-    rc, out, _ = run_cmd([adb, "devices", "-l"], timeout=8.0)
+    rc, out, _ = run_adb_cmd(adb, ["devices", "-l"], timeout=8.0, retries=2, wait_on_retry=False)
     if rc != 0:
         return []
     devices: List[Dict[str, str]] = []
@@ -212,9 +267,12 @@ def forward_mcp_port(
     if not adb:
         return None
     for device_port in (60149, 60148):
-        rc, _, _ = run_cmd(
-            [adb, "-s", serial, "forward", f"tcp:{local_port}", f"tcp:{device_port}"],
-            timeout=5.0,
+        rc, _, _ = run_adb_cmd(
+            adb,
+            ["forward", f"tcp:{local_port}", f"tcp:{device_port}"],
+            serial=serial,
+            timeout=6.0,
+            retries=3,
         )
         if rc == 0:
             health = check_mcp_health(local_port, timeout=health_timeout)
@@ -293,8 +351,8 @@ def tool_emulator_status(args: Dict[str, Any]) -> Dict[str, Any]:
     if serial:
         device_kind = "emulator" if is_emulator_serial(serial) else "physical"
         if adb:
-            _, m_out, _ = run_cmd([adb, "-s", serial, "shell", "getprop", "ro.product.model"], timeout=4.0)
-            _, a_out, _ = run_cmd([adb, "-s", serial, "shell", "getprop", "ro.product.cpu.abilist"], timeout=4.0)
+            _, m_out, _ = run_adb_cmd(adb, ["shell", "getprop", "ro.product.model"], serial=serial, timeout=4.0, retries=2)
+            _, a_out, _ = run_adb_cmd(adb, ["shell", "getprop", "ro.product.cpu.abilist"], serial=serial, timeout=4.0, retries=2)
             device_model = m_out.strip() or None
             device_abi = a_out.strip() or None
 
@@ -555,7 +613,7 @@ def tool_emulator_devices(args: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def list_third_party_packages(adb: str, serial: str) -> set:
-    rc, out, _ = run_cmd([adb, "-s", serial, "shell", "pm", "list", "packages", "-3"], timeout=10.0)
+    rc, out, _ = run_adb_cmd(adb, ["shell", "pm", "list", "packages", "-3"], serial=serial, timeout=10.0, retries=3)
     pkgs = set()
     if rc == 0:
         for line in out.splitlines():
@@ -612,11 +670,11 @@ def tool_emulator_install_apk(args: Dict[str, Any]) -> Dict[str, Any]:
             return {"ok": False, "error": f"No .apk files found in {apk_path}"}
 
         if len(apk_files) == 1:
-            cmd = [adb, "-s", serial, "install"] + flags + [apk_files[0]]
+            adb_install_args = ["install"] + flags + [apk_files[0]]
         else:
-            cmd = [adb, "-s", serial, "install-multiple"] + flags + apk_files
+            adb_install_args = ["install-multiple"] + flags + apk_files
 
-        rc, out, err_s = run_cmd(cmd, timeout=180.0)
+        rc, out, err_s = run_adb_cmd(adb, adb_install_args, serial=serial, timeout=180.0, retries=2)
         after_pkgs = list_third_party_packages(adb, serial)
         new_pkgs = sorted(after_pkgs - before_pkgs)
 
@@ -1337,6 +1395,29 @@ def _optimize_screenshot_result(result: Dict[str, Any], arguments: Dict[str, Any
             pass
 
 
+def _is_transient_http_transport_error(exc: Exception) -> bool:
+    """True when the local adb-forwarded TCP tunnel dropped (e.g. adbd restarted after `adb root`)
+    rather than a slow RPC timeout."""
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return False
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, (socket.timeout, TimeoutError)):
+            return False
+        return True
+    return isinstance(
+        exc,
+        (
+            http.client.RemoteDisconnected,
+            http.client.BadStatusLine,
+            http.client.IncompleteRead,
+            ConnectionResetError,
+            ConnectionRefusedError,
+            BrokenPipeError,
+        ),
+    )
+
+
 def forward_device_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
     ready, err = ensure_device_ready(auto_start=AUTO_START)
     if not ready:
@@ -1354,64 +1435,80 @@ def forward_device_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, 
             "params": {"name": name, "arguments": arguments},
         }
     ).encode("utf-8")
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{DEFAULT_PORT}/mcp",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        with _NO_PROXY_OPENER.open(req, timeout=120.0) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            if "result" in data:
-                result = data["result"]
-                if name == "device_screenshot":
-                    _optimize_screenshot_result(result, arguments)
-                if (
-                    name in _REBOOT_PROFILE_TOOLS
-                    and arguments.get("wait_for_boot", True) is not False
-                    and isinstance(result, dict)
-                    and not result.get("isError")
-                    and isinstance(result.get("content"), list)
-                    and result["content"]
-                ):
-                    first = result["content"][0]
-                    if isinstance(first, dict) and first.get("type") == "text":
-                        try:
-                            parsed = json.loads(first.get("text", ""))
-                            if isinstance(parsed, dict) and parsed.get("reboot_scheduled") is True:
-                                log_err(
-                                    f"Tool '{name}' scheduled reboot; waiting for device to boot and reconnecting..."
-                                )
-                                boot_info = _wait_for_device_reboot_and_reconnect(pre_serial)
-                                parsed.update(boot_info)
-                                first["text"] = json.dumps(parsed, ensure_ascii=False, indent=2)
-                        except Exception:
-                            pass
-                return result
-            if "error" in data:
+
+    last_exc: Optional[Exception] = None
+    for attempt in range(2):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{DEFAULT_PORT}/mcp",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with _NO_PROXY_OPENER.open(req, timeout=120.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if "result" in data:
+                    result = data["result"]
+                    if name == "device_screenshot":
+                        _optimize_screenshot_result(result, arguments)
+                    if (
+                        name in _REBOOT_PROFILE_TOOLS
+                        and arguments.get("wait_for_boot", True) is not False
+                        and isinstance(result, dict)
+                        and not result.get("isError")
+                        and isinstance(result.get("content"), list)
+                        and result["content"]
+                    ):
+                        first = result["content"][0]
+                        if isinstance(first, dict) and first.get("type") == "text":
+                            try:
+                                parsed = json.loads(first.get("text", ""))
+                                if isinstance(parsed, dict) and parsed.get("reboot_scheduled") is True:
+                                    log_err(
+                                        f"Tool '{name}' scheduled reboot; waiting for device to boot and reconnecting..."
+                                    )
+                                    boot_info = _wait_for_device_reboot_and_reconnect(pre_serial)
+                                    parsed.update(boot_info)
+                                    first["text"] = json.dumps(parsed, ensure_ascii=False, indent=2)
+                            except Exception:
+                                pass
+                    return result
+                if "error" in data:
+                    return {
+                        "isError": True,
+                        "content": [{"type": "text", "text": json.dumps(data["error"], ensure_ascii=False)}],
+                    }
                 return {
-                    "isError": True,
-                    "content": [{"type": "text", "text": json.dumps(data["error"], ensure_ascii=False)}],
+                    "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
                 }
-            return {
-                "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+        except Exception as e:
+            last_exc = e
+            if attempt == 0 and _is_transient_http_transport_error(e):
+                # Self-heal adb forward drop (e.g. external `adb root` restarted adbd) and retry once.
+                log_err(f"Transient MCP tunnel error on '{name}': {e}; re-forwarding adb port and retrying...")
+                time.sleep(0.5)
+                ser = pre_serial or pick_active_serial()
+                adb = find_adb()
+                if adb and ser:
+                    run_cmd([adb, "-s", ser, "wait-for-device"], timeout=5.0)
+                    if forward_mcp_port(ser, DEFAULT_PORT, health_timeout=2.5):
+                        continue
+            break
+
+    return {
+        "isError": True,
+        "content": [
+            {
+                "type": "text",
+                "text": json.dumps(
+                    {
+                        "error": f"Failed to invoke on-device tool '{name}': {last_exc}",
+                        "hint": "Call emulator_status() to check emulator health or emulator_start() to reconnect.",
+                    },
+                    ensure_ascii=False,
+                ),
             }
-    except Exception as e:
-        return {
-            "isError": True,
-            "content": [
-                {
-                    "type": "text",
-                    "text": json.dumps(
-                        {
-                            "error": f"Failed to invoke on-device tool '{name}': {e}",
-                            "hint": "Call emulator_status() to check emulator health or emulator_start() to reconnect.",
-                        },
-                        ensure_ascii=False,
-                    ),
-                }
-            ],
-        }
+        ],
+    }
 
 
 # ======================== MCP Stdio JSON-RPC Loop ========================

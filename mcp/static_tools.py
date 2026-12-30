@@ -17,6 +17,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 import zipfile
@@ -60,6 +61,72 @@ def _run(cmd: List[str], timeout: float = 120.0) -> Tuple[int, str, str]:
         return 124, "", f"timed out after {timeout}s"
     except FileNotFoundError as e:
         return 127, "", str(e)
+
+
+_TRANSIENT_ADB_ERRORS = (
+    "error: closed",
+    "device offline",
+    "protocol fault",
+    "connection reset",
+    "cannot connect to daemon",
+    "broken pipe",
+    "transport closed",
+)
+
+
+def _is_transient_adb_error(rc: int, out: str, err: str) -> bool:
+    if rc == 0:
+        return False
+    combined = ((err or "") + "\n" + (out or "")).strip().lower()
+    if combined == "closed" or combined.endswith("error: closed"):
+        return True
+    return any(tok in combined for tok in _TRANSIENT_ADB_ERRORS)
+
+
+def _run_adb(
+    adb: str,
+    serial: str,
+    adb_args: List[str],
+    timeout: float = 120.0,
+    retries: int = 3,
+) -> Tuple[int, str, str]:
+    cmd = [adb, "-s", serial] + adb_args
+    attempts = max(1, int(retries))
+    rc, out, err = 1, "", ""
+    for attempt in range(attempts):
+        rc, out, err = _run(cmd, timeout=timeout)
+        if rc == 0 or not _is_transient_adb_error(rc, out, err) or attempt + 1 >= attempts:
+            return rc, out, err
+        time.sleep(0.4 * (attempt + 1))
+        _run([adb, "-s", serial, "wait-for-device"], timeout=4.0)
+    return rc, out, err
+
+
+def _run_adb_bytes(
+    adb: str,
+    serial: str,
+    adb_args: List[str],
+    timeout: float = 180.0,
+    retries: int = 3,
+) -> Tuple[int, bytes, str]:
+    cmd = [adb, "-s", serial] + adb_args
+    attempts = max(1, int(retries))
+    rc, out_b, err_s = 1, b"", ""
+    for attempt in range(attempts):
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+            rc = proc.returncode
+            out_b = proc.stdout
+            err_s = proc.stderr.decode("utf-8", errors="replace")
+        except subprocess.TimeoutExpired:
+            return 124, b"", f"timed out after {timeout}s"
+        except Exception as exc:
+            return 1, b"", str(exc)
+        if rc == 0 or not _is_transient_adb_error(rc, "", err_s) or attempt + 1 >= attempts:
+            return rc, out_b, err_s
+        time.sleep(0.4 * (attempt + 1))
+        _run([adb, "-s", serial, "wait-for-device"], timeout=4.0)
+    return rc, out_b, err_s
 
 
 def _norm_class_to_dot(name: str) -> str:
@@ -884,7 +951,7 @@ def tool_emulator_pull_artifacts(
     used_http_fallback = False
 
     if package:
-        rc, out, err = _run([adb, "-s", serial, "shell", "pm", "path", package], timeout=15.0)
+        rc, out, err = _run_adb(adb, serial, ["shell", "pm", "path", package], timeout=15.0)
         if rc != 0 or not out.strip():
             errors.append(f"pm path {package} failed: {err.strip()}")
         else:
@@ -896,7 +963,7 @@ def tool_emulator_pull_artifacts(
                     continue
                 rpath = line[len("package:") :].strip()
                 local_apk = apk_dir / Path(rpath).name
-                prc, _, perr = _run([adb, "-s", serial, "pull", rpath, str(local_apk)], timeout=180.0)
+                prc, _, perr = _run_adb(adb, serial, ["pull", rpath, str(local_apk)], timeout=180.0)
                 if prc == 0 and local_apk.is_file():
                     pulled.append(str(local_apk))
                     if extract_libs and zipfile.is_zipfile(local_apk):
@@ -920,7 +987,7 @@ def tool_emulator_pull_artifacts(
             dumps_local.mkdir(parents=True, exist_ok=True)
             for sub in ("dumps", "net"):
                 rsub = f"{sdir}/{sub}"
-                prc, _, _ = _run([adb, "-s", serial, "pull", rsub, str(dumps_local)], timeout=180.0)
+                prc, _, _ = _run_adb(adb, serial, ["pull", rsub, str(dumps_local)], timeout=180.0)
                 if prc == 0 and (dumps_local / sub).exists():
                     for p in sorted((dumps_local / sub).rglob("*")):
                         if p.is_file():
@@ -955,21 +1022,13 @@ def tool_emulator_pull_artifacts(
             local_dst = dest_dir / (Path(remote_path).name + suffix)
             adb_ok = False
             adb_err = ""
-            try:
-                proc = subprocess.run(
-                    [adb, "-s", serial, "exec-out", "sh", "-c", shell_cmd],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    timeout=180.0,
-                )
-                if proc.returncode == 0 and (proc.stdout or not proc.stderr):
-                    local_dst.write_bytes(proc.stdout)
-                    pulled.append(str(local_dst))
-                    adb_ok = True
-                else:
-                    adb_err = proc.stderr.decode("utf-8", errors="replace").strip()
-            except Exception as exc:
-                adb_err = str(exc)
+            brc, bout, berr = _run_adb_bytes(adb, serial, ["exec-out", "sh", "-c", shell_cmd], timeout=180.0)
+            if brc == 0 and (bout or not berr):
+                local_dst.write_bytes(bout)
+                pulled.append(str(local_dst))
+                adb_ok = True
+            else:
+                adb_err = berr.strip()
 
             if not adb_ok:
                 if remote_path.startswith("/data/local/trace_aosp"):
@@ -986,7 +1045,7 @@ def tool_emulator_pull_artifacts(
                     errors.append(f"incremental pull {remote_path} failed: {adb_err}")
         else:
             local_dst = dest_dir / Path(remote_path).name
-            prc, pout, perr = _run([adb, "-s", serial, "pull", remote_path, str(local_dst)], timeout=180.0)
+            prc, pout, perr = _run_adb(adb, serial, ["pull", remote_path, str(local_dst)], timeout=180.0)
             if prc == 0:
                 if local_dst.is_dir():
                     for p in sorted(local_dst.rglob("*")):
