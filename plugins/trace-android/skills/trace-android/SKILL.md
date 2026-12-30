@@ -60,7 +60,7 @@ Always follow this clean, generalizable pipeline so you never interfere with unk
 3. Inspect captured HTTP/HTTPS traffic & check blind spots:
    - `net_get_http_flows()` (decodes HTTP/1.x + HTTP/2 HPACK/Huffman + gzip/deflate; binary protobuf/zstd bodies are UTF-8 safe)
    - `net_pcap_stop()` automatically returns compact capture `diagnostics` (`quic_packets`, `undecrypted_tcp_hosts`, `truncated_tls_records`, `warnings`) — great quick check right after stopping capture; use `net_diagnose_capture()` for the full per-host + `bundled_tls_candidates` breakdown.
-   - `get_tls_flows()` returns raw plaintext TLS records with `captured_bytes` and `truncated_at`; adjust `max_tls_bytes` (up to `65536`) via `trace_set_config(max_tls_bytes=65536)` when large bodies are truncated.
+   - `get_tls_flows()` reads across auto-rotated `net/tls_flows*.jsonl` (capped at `max_tls_log_mb=64` MB by default via `trace_set_config`) with `captured_bytes`, `truncated_at`, and incremental line-range pagination (`start_line`, `end_line`, `tail=true`); adjust `max_tls_bytes` (up to `65536`) when large bodies are truncated, or pull a slice quickly via `emulator_pull_artifacts(remote_path=..., start_line=..., end_line=...)` / `tail_lines=...`.
 
 ### Phase B — Explicit Escalation Only When Diagnostics Flag Blind Spots
 Read `warnings` from `net_diagnose_capture()` and act on the exact evidence:
@@ -84,7 +84,7 @@ Read `warnings` from `net_diagnose_capture()` and act on the exact evidence:
   `get_java_trace()`.
 - **Batch Native Multi-`.so` Inline Hooks (up to 512 slots, ARM64 & 32-bit ARM/Thumb-2)**:
   `trace_add_hook(hooks=[{"so_name": "liba.so", "offsets": ["0x1000", "0x2000"], "max_hits": 5}, {"so_name": "libb.so", "symbols": ["foo", "bar"], "max_hits": 5}])`
-  - Supports `arg_count` up to `10` (ARM64 `x0..x9`, so `arg_count=9` captures `x8` indirect-result/output pointers) and synchronous `dump_mem_bytes` up to `4096` bytes across all pointer args (`arg_ptr_mask` auto-defaults to `(1<<arg_count)-1` when omitted) + `ret_mem`.
+  - Supports `arg_count` up to `10` (ARM64 `x0..x9`, so `arg_count=9` captures `x8` indirect-result/output pointers), synchronous `dump_mem_bytes` up to `65536` bytes (`arg_ptr_mask` auto-defaults to `(1<<arg_count)-1` when omitted) + per-arg sizing via `dump_mem_bytes_per_arg=[64, 65536]` (or `{"1": 65536}`) + `ret_mem`, and synchronous pointer-following via `follow_ptrs=[{"arg": 0, "offset": 16, "bytes": 1024, "len_offset": 12}]` (emits `ptr_dumps[]` directly inside the hook callback — zero `SIGSTOP` or `asm_trace` slowdown needed for struct descriptors).
   - For inner-loop or mid-function hooks, use `mode="entry_only"` (zero-stack-leak tail-jump preserving exact `SP`, `LR`, `NZCV`, `x0..x15`, `q0..q31`) combined with `sample_rate=N` or `count_only=true`.
   - Duplicate `(so_name, offset/symbol)` hooks replace the existing rule cleanly and report `replaced_hook_ids` + `warnings` (only one inline hook occupies a given address).
   - On 32-bit ARM (`armeabi-v7a`), symbol hooks preserve the Thumb bit automatically; for
@@ -123,7 +123,8 @@ cross-references (Xrefs), or read Java/C pseudo-code before hooking:
      into `trace_add_hook` (or `read_memory(pid, so_name, offset, disasm=true)`).
    - For deep crypto/obfuscated native algorithms, run **zero-`ptrace` instruction-level
      assembly execution trace (Unidbg style)**:
-     `trace_add_hook(so_name="libfoo.so", offset="0x1234", mode="asm_trace", max_hits=1, max_instructions=20000, follow_calls="same_so")`
+     `trace_add_hook(so_name="libfoo.so", offset="0x1234", mode="asm_trace", max_hits=1, max_instructions=20000, max_duration_ms=2000, follow_calls="same_so")`
+     *(recommended `max_instructions=5000..50000` on emulators; protected by `max_duration_ms` wall-clock budget which gracefully stops with `stop_reason="time_budget"` instead of hanging QEMU)*
      → trigger on device → `get_asm_trace(format="text", limit=200)` (or `contains="CALL_EXT"`).
 5. **Clean up hooks AND shut down the emulator** when finished:
    - Remove active hooks (`trace_remove_hook(clear_all=true)`,
@@ -133,7 +134,25 @@ cross-references (Xrefs), or read Java/C pseudo-code before hooking:
      emulator is never left running in the background (unless the user explicitly asked
      to keep the emulator open).
 
-## 3. AccessibilityService Development Workflow
+## 3. One-Click New Device ("一键新机") Workflow
+
+Whenever a security researcher needs a fresh device identity (testing device registration,
+anti-fraud/risk-control verification, multi-device behavior, or escaping a device ban without
+reinstalling the OS or APKs):
+
+1. **Inspect available presets / snapshots** (optional):
+   `device_profile_list_presets()` (12 internally consistent Android 11 phone presets across
+   Pixel, Samsung, Xiaomi, OnePlus, OPPO, vivo + 9 regions/15 carriers) or `device_profile_get()`.
+2. **Switch to a brand-new device identity**:
+   - Example: `device_new_identity(preset="xiaomi_mi11", region="CN", clean_packages=["com.target.app"], save_as="device_a", reboot=true)`
+   - Or full sandbox refresh: `device_new_identity(preset="random", region="US", clean_mode="all_third_party", reboot=true)`
+   - Automatically updates `/dev/__properties__` in `init` at early boot (preserving Emulator/Pixel 2 HALs), isolates `bionic/libc` native properties / `uname` / `/proc/cpuinfo` / `/proc/cmdline` / `/proc/sys/kernel/random/boot_id` / `ioctl` MAC, rotates per-app `ANDROID_ID` (SSAID) + `MediaDrm` Widevine `deviceUniqueId` + Telephony (Luhn IMEI/ICCID, IMSI, carrier) + Wi-Fi/BT + non-mock `LocationManagerService` GPS + anti-emulator hiding (`adb_enabled=0`, `ro.kernel.qemu` hidden, `release-keys`), wipes target app data/Keystore/SDCard markers while keeping APKs & TraceAOSP CAs intact, reboots cleanly, and auto-reconnects via the host MCP bridge (`wait_for_boot=true`).
+3. **Multi-device snapshot switching**:
+   - Save / switch / delete virtual device profiles via `device_profile_manage(action="save"|"load"|"list"|"delete", name="device_a")`.
+   - Restore stock identity via `device_profile_reset(reboot=true)`.
+   - Also available directly from `adb shell trace_newdev new --preset pixel5 --region US --clean com.target.app`.
+
+## 4. AccessibilityService Development Workflow
 
 When the user is building or debugging an Android `AccessibilityService`:
 1. Call `device_interactive_elements(all_windows=true)` to inspect every interactive node
@@ -150,7 +169,7 @@ When the user is building or debugging an Android `AccessibilityService`:
 4. If target elements live inside a WebView/Flutter/Compose container that isn't marked important,
    pass `include_not_important=true` or `include_non_interactive=true`.
 
-## 4. Mandatory Teardown Rule (Do Not Leave Emulator Running)
+## 5. Mandatory Teardown Rule (Do Not Leave Emulator Running)
 
 - Every time you finish using the Android emulator for a task (testing, packet capture,
   hooking, APK pulling, tracing), you **MUST** call `emulator_stop()` before finishing
@@ -158,7 +177,7 @@ When the user is building or debugging an Android `AccessibilityService`:
 - Only skip `emulator_stop()` if the user explicitly asks to keep the emulator open (or
   when operating on a physical USB phone rather than an emulator).
 
-## 5. Communicating With Non-Technical Users
+## 6. Communicating With Non-Technical Users
 
 - Do **not** ask the user to manually open Android Studio, run `adb forward`, or type
   terminal commands when a host MCP tool (`emulator_start`, `emulator_install_apk`,

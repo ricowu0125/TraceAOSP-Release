@@ -1,6 +1,6 @@
 {
-  "source_version": "1.2.0",
-  "instructions": "TraceAOSP is an on-device in-core Android tracing, phone control, packet capture & reverse-engineering MCP server (zero Frida, zero root, zero Magisk, zero /system remount).\nSession logs live under /data/local/trace_aosp/sessions/<sid>/:\n  - modules.jsonl: loaded .so libraries (so_name, path, base, load_bias, size), passively detected bundled TLS symbols (bundled_tls_detected), opt-in bundled TLS hooks (tls_hook_armed), & dex_dump entries\n  - jni_map.jsonl: auto-captured ART RegisterNatives (class, method, sig -> so_name + offset)\n  - java/trace_pid_<pid>.jsonl: hooked Java class/method enter/leave (this, args, ret, exception, java_bt, override)\n  - native/trace_pid_<pid>.jsonl: hooked native .so function enter/leave (args x0..x9, ret, arg0..9_pre/post up to 4096B, bt; hook_id is an integer)\n  - net/tls_flows.jsonl: system BoringSSL AND auto-hooked bundled TLS plaintext SSL_read/SSL_write up to max_tls_bytes (65536B, pinning-proof, HTTP/1.x + HTTP/2, correlated by origin_call_id)\n  - net/packets.jsonl & net/capture_*.pcap: raw AF_PACKET network capture (TCP/UDP/DNS/HTTP/TLS-SNI/QUIC + DNS-IP resolved_host + UID/package)\n  - dumps/dex/, dumps/screen_*.png, dumps/*.bin: unpacked DEX, screenshots, and .so memory dumps\nCross-channel correlation keys: pid, tid, seq (per-PID monotonic), call_id, parent_call_id, origin_call_id.\nRecommended autonomous reverse-engineering workflow:\n  1. Start with passive capture: trace_set_config(target_package/target_apk/target_pid, profile='light' or 'network') (auto_hook_bundled_tls=false by default: zero inline modification of third-party .so) + net_pcap_start(target_package=...).\n  2. Call app_launch(package) (automatically reuses active session if already configured for that package), then inspect/drive the phone with device_interactive_elements (zero-conflict Accessibility daemon: ~5-40ms, multi-window, live video safe, never suppresses user AccessibilityServices, returns actions/tree_path/selector_hint/element_id), device_interact (native AccessibilityNodeInfo.performAction by element_id or selector), device_screenshot, device_ui_tree, device_tap, device_swipe, device_input_text, device_keyevent.\n  3. Inspect network traffic via net_get_http_flows (decodes HTTP/1.x AND HTTP/2 HPACK/Huffman + returns capture diagnostics), net_pcap_stop (returns compact diagnostics with undecrypted_tcp_hosts, truncated_tls_records, and warnings), net_diagnose_capture (full per-host breakdown & bundled_tls_candidates), get_tls_flows (reports captured_bytes & truncated_at), and net_get_packets.\n  4. Only when diagnostics flag blind spots, escalate explicitly using Hook/Trace/Network controls: net_set_quic_block(enabled=true, target_package=...) for QUIC_BYPASS; trace_set_config(auto_hook_bundled_tls=true) or targeted trace_add_hook / trace_add_java_hook for BUNDLED_TLS_NOT_HOOKED / UNDECRYPTED_TLS_TRAFFIC.\n  5. Hook Java classes/methods live via trace_add_java_hook(class_name='com.foo.SignUtil', method_name='sign' | methods[] | batch hooks[]) (up to 256 rules; supports args/ret/backtrace + return override).\n  6. Call list_modules(pid), list_jni_natives(), and read_memory(pid, so_name, offset, disasm=true) to discover .so base addresses, JNI offsets, and ARM64/ARM32/Thumb-2 assembly.\n  7. Hook one or many native .so functions live via trace_add_hook(so_name='libtarget.so', offset/offsets[]/symbol/symbols[]/address+pid | batch hooks[] across multiple .so files, up to 512 slots; arg_count up to 10 incl. x8, dump_mem_bytes up to 4096, sample_rate/count_only; supports ARM64, 32-bit ARM/Thumb-2, & x86_64) — hot-arms live in ~150ms. Use mode='entry_only' for zero-stack-leak mid-function/loop hooks, or mode='asm_trace' for zero-ptrace ARM64 & ARM32/Thumb-2 per-instruction assembly execution trace (read via get_asm_trace()).\n  8. Optionally use trace_set_gate('open'/'close') around a UI action (e.g. device_tap) to isolate only that action.\n  9. Use get_java_trace, get_records, get_call_tree (unified Java+Native), search_all, and slice_algo_trace (Java+Native+TLS) to trace from network sink back to crypto/signing inputs.\n  10. For MITM proxy capture without root: call net_add_ca_cert(pem) + device_set_proxy(host_port='ip:port').\n",
+  "source_version": "1.3.0",
+  "instructions": "TraceAOSP is an on-device in-core Android tracing, phone control, packet capture, One-Click New Device ('一键新机'), & reverse-engineering MCP server (zero Frida, zero root, zero Magisk, zero /system remount).\nSession logs live under /data/local/trace_aosp/sessions/<sid>/:\n  - modules.jsonl: loaded .so libraries (so_name, path, base, load_bias, size), passively detected bundled TLS symbols (bundled_tls_detected), opt-in bundled TLS hooks (tls_hook_armed), & dex_dump entries\n  - jni_map.jsonl: auto-captured ART RegisterNatives (class, method, sig -> so_name + offset)\n  - java/trace_pid_<pid>.jsonl: hooked Java class/method enter/leave (this, args, ret, exception, java_bt, override)\n  - native/trace_pid_<pid>.jsonl: hooked native .so function enter/leave (args x0..x9, ret, arg0..9_pre/post up to 4096B, bt; hook_id is an integer)\n  - net/tls_flows.jsonl: system BoringSSL AND auto-hooked bundled TLS plaintext SSL_read/SSL_write up to max_tls_bytes (65536B, pinning-proof, HTTP/1.x + HTTP/2, correlated by origin_call_id)\n  - net/packets.jsonl & net/capture_*.pcap: raw AF_PACKET network capture (TCP/UDP/DNS/HTTP/TLS-SNI/QUIC + DNS-IP resolved_host + UID/package)\n  - dumps/dex/, dumps/screen_*.png, dumps/*.bin: unpacked DEX, screenshots, and .so memory dumps\nCross-channel correlation keys: pid, tid, seq (per-PID monotonic), call_id, parent_call_id, origin_call_id.\nRecommended autonomous reverse-engineering workflow:\n  1. Start with passive capture: trace_set_config(target_package/target_apk/target_pid, profile='light' or 'network') (auto_hook_bundled_tls=false by default: zero inline modification of third-party .so) + net_pcap_start(target_package=...).\n  2. Call app_launch(package) (automatically reuses active session if already configured for that package), then inspect/drive the phone with device_interactive_elements (zero-conflict Accessibility daemon: ~5-40ms, multi-window, live video safe, never suppresses user AccessibilityServices, returns actions/tree_path/selector_hint/element_id), device_interact (native AccessibilityNodeInfo.performAction by element_id or selector), device_screenshot, device_ui_tree, device_tap, device_swipe, device_input_text, device_keyevent.\n  3. Inspect network traffic via net_get_http_flows (decodes HTTP/1.x AND HTTP/2 HPACK/Huffman + returns capture diagnostics), net_pcap_stop (returns compact diagnostics with undecrypted_tcp_hosts, truncated_tls_records, and warnings), net_diagnose_capture (full per-host breakdown & bundled_tls_candidates), get_tls_flows (reports captured_bytes & truncated_at), and net_get_packets.\n  4. Only when diagnostics flag blind spots, escalate explicitly using Hook/Trace/Network controls: net_set_quic_block(enabled=true, target_package=...) for QUIC_BYPASS; trace_set_config(auto_hook_bundled_tls=true) or targeted trace_add_hook / trace_add_java_hook for BUNDLED_TLS_NOT_HOOKED / UNDECRYPTED_TLS_TRAFFIC.\n  5. Hook Java classes/methods live via trace_add_java_hook(class_name='com.foo.SignUtil', method_name='sign' | methods[] | batch hooks[]) (up to 256 rules; supports args/ret/backtrace + return override).\n  6. Call list_modules(pid), list_jni_natives(), and read_memory(pid, so_name, offset, disasm=true) to discover .so base addresses, JNI offsets, and ARM64/ARM32/Thumb-2 assembly.\n  7. Hook one or many native .so functions live via trace_add_hook(so_name='libtarget.so', offset/offsets[]/symbol/symbols[]/address+pid | batch hooks[] across multiple .so files, up to 512 slots; arg_count up to 10 incl. x8, dump_mem_bytes up to 4096, sample_rate/count_only; supports ARM64, 32-bit ARM/Thumb-2, & x86_64) — hot-arms live in ~150ms. Use mode='entry_only' for zero-stack-leak mid-function/loop hooks, or mode='asm_trace' for zero-ptrace ARM64 & ARM32/Thumb-2 per-instruction assembly execution trace (read via get_asm_trace()).\n  8. Optionally use trace_set_gate('open'/'close') around a UI action (e.g. device_tap) to isolate only that action.\n  9. Use get_java_trace, get_records, get_call_tree (unified Java+Native), search_all, and slice_algo_trace (Java+Native+TLS) to trace from network sink back to crypto/signing inputs.\n  10. For MITM proxy capture without root: call net_add_ca_cert(pem) + device_set_proxy(host_port='ip:port').\n  11. For One-Click New Device ('一键新机'): call device_profile_list_presets(), device_new_identity(preset='random'|'pixel5'|'xiaomi_mi11'|..., region='CN'|'US'|..., clean_packages=[...]|clean_mode='all_third_party', save_as='device_a', reboot=true), device_profile_get(), device_profile_manage(action='load'|'save'|'list'|'delete'), or device_profile_reset() — changes apply from early init across /dev/__properties__, bionic libc (native props, uname, /proc/cpuinfo, boot_id, MAC), and Android framework (Build, SSAID, MediaDrm Widevine ID, Telephony, Wi-Fi/BT, non-mock GPS) without reinstalling the OS or APKs.\n",
   "tools": [
     {
       "description": "Return Android device version, ABI, build fingerprint, gate status, and active TraceAOSP session.",
@@ -178,6 +178,10 @@
             "description": "Max plaintext bytes captured per TLS read/write record (256..65536, default 65536)",
             "type": "integer"
           },
+          "max_tls_log_mb": {
+            "description": "Total rotated disk cap in MB for net/tls_flows*.jsonl per session (default 64, 0 = unlimited, max 1024; prevents 600MB+ unbounded logs)",
+            "type": "integer"
+          },
           "new_session": {
             "description": "Create a new session directory (default false)",
             "type": "boolean"
@@ -276,23 +280,35 @@
             "type": "boolean"
           },
           "dump_mem_bytes": {
-            "description": "Bytes to pre/post hexdump synchronously for valid pointer args & ret_mem (0..4096, default 64)",
+            "description": "Default bytes to pre/post hexdump synchronously for valid pointer args & ret_mem (0..65536, default 64)",
             "type": "integer"
+          },
+          "dump_mem_bytes_per_arg": {
+            "description": "Optional per-arg dump sizes (0..65536) overriding dump_mem_bytes, e.g. [64, 65536] (0 skips that arg; also accepts object map like {'1': 65536})",
+            "type": "array"
           },
           "follow_calls": {
             "description": "For mode='asm_trace': 'same_so' (default: trace inside target .so, run external libc/libart natively) | 'none' | 'all'",
             "type": "string"
           },
-          "hooks": {
-            "description": "Batch mode: array of hook objects ({so_name, offset/offsets/symbol/symbols/address, pid, mode, arg_count, dump_mem_bytes, arg_ptr_mask, backtrace, max_hits, sample_rate, count_only, max_instructions, follow_calls}) across multiple .so files in one atomic update",
+          "follow_ptrs": {
+            "description": "Up to 8 synchronous pointer-following dumps inside the hook callback (emitted in ptr_dumps[]): [{arg: 0..9|'ret', offset: 16, bytes: 1024, len_offset?: 12, len_size?: 4, target_offset?: 0, ptr_size?: 8, when?: 'enter'|'leave'|'both'}]. Reads *(arg+offset) synchronously before/after the call with zero SIGSTOP or asm_trace slowdown.",
             "type": "array"
+          },
+          "hooks": {
+            "description": "Batch mode: array of hook objects ({so_name, offset/offsets/symbol/symbols/address, pid, mode, arg_count, dump_mem_bytes, dump_mem_bytes_per_arg, follow_ptrs, arg_ptr_mask, backtrace, max_hits, sample_rate, count_only, max_instructions, max_duration_ms, follow_calls}) across multiple .so files in one atomic update",
+            "type": "array"
+          },
+          "max_duration_ms": {
+            "description": "For mode='asm_trace': wall-clock safety budget in ms per call before gracefully resuming native execution with stop_reason='time_budget' (default 2000, range 100..10000; prevents QEMU/ANR hangs)",
+            "type": "integer"
           },
           "max_hits": {
             "description": "Optional hit cap (0 = unlimited for call/entry_only; defaults to 1 for asm_trace)",
             "type": "integer"
           },
           "max_instructions": {
-            "description": "For mode='asm_trace': max ARM64 instructions to record per call (default 20000, max 200000)",
+            "description": "For mode='asm_trace': max ARM64/ARM32 instructions to record per call (default 20000, recommended <=50000 on emulators, cap 200000; protected by max_duration_ms)",
             "type": "integer"
           },
           "mode": {
@@ -572,24 +588,36 @@
       "name": "net_remove_ca_cert"
     },
     {
-      "description": "Read BoringSSL plaintext SSL_read/SSL_write captures from net/tls_flows.jsonl (works even with SSL pinning).",
+      "description": "Read BoringSSL & bundled-TLS plaintext SSL_read/SSL_write captures across rotated net/tls_flows*.jsonl files (works even with SSL pinning). Supports incremental line-range pagination (start_line/cursor, end_line, tail=true).",
       "inputSchema": {
         "properties": {
           "cursor": {
-            "description": "0-based line offset for pagination (default 0)",
+            "description": "0-based global line offset for pagination (default 0; alias: start_line)",
             "type": "integer"
           },
           "direction": {
             "description": "Optional filter: 'write' | 'read'",
             "type": "string"
           },
+          "end_line": {
+            "description": "Optional 0-based exclusive end line (stops reading at line index >= end_line)",
+            "type": "integer"
+          },
           "limit": {
-            "description": "Max records (default 50)",
+            "description": "Max records (default 50, max 500)",
             "type": "integer"
           },
           "sni_filter": {
             "description": "Optional substring filter on TLS SNI hostname",
             "type": "string"
+          },
+          "start_line": {
+            "description": "0-based inclusive start line for incremental pulling (overrides cursor when set)",
+            "type": "integer"
+          },
+          "tail": {
+            "description": "If true, return the last 'limit' matching lines from the end of the session TLS logs",
+            "type": "boolean"
           },
           "text_filter": {
             "description": "Optional substring filter on captured payload text/hex",
@@ -1062,7 +1090,7 @@
       "name": "get_summary"
     },
     {
-      "description": "Stream and paginate JSONL records from a trace channel (native | modules | jni_map | tls | packets | java) with substring/field filters.",
+      "description": "Stream and paginate JSONL records from a trace channel (native | modules | jni_map | tls | packets | java) with substring/field filters and incremental line-range reads (start_line/cursor, end_line, tail=true).",
       "inputSchema": {
         "properties": {
           "call_id": {
@@ -1078,7 +1106,11 @@
             "type": "string"
           },
           "cursor": {
-            "description": "0-based global matched-or-raw line offset (default 0)",
+            "description": "0-based global raw line offset (default 0; alias: start_line)",
+            "type": "integer"
+          },
+          "end_line": {
+            "description": "Optional 0-based exclusive end line (stops reading once line index >= end_line)",
             "type": "integer"
           },
           "hook_id": {
@@ -1092,6 +1124,14 @@
           "pid": {
             "description": "Optional PID filter for per-PID channels",
             "type": "integer"
+          },
+          "start_line": {
+            "description": "0-based inclusive start line (overrides cursor when set)",
+            "type": "integer"
+          },
+          "tail": {
+            "description": "If true, return the last 'limit' matching records from the end of the channel",
+            "type": "boolean"
           }
         },
         "required": [
@@ -1218,6 +1258,195 @@
         "type": "object"
       },
       "name": "get_asm_trace"
+    },
+    {
+      "description": "List all built-in consistent Android 11 real-device presets (Pixel, Samsung, Xiaomi, OnePlus, OPPO, vivo), supported regions/carriers, and saved device snapshots.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "device_profile_list_presets"
+    },
+    {
+      "description": "Inspect the currently configured TraceAOSP device profile (active.conf), live booted system properties, saved snapshots, and whether a reboot is pending to apply changes.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "device_profile_get"
+    },
+    {
+      "description": "One-Click New Device ('一键新机'): generates a consistent Android 11 real-device identity (Build/ro.* in /dev/__properties__, bionic libc native/ProcFS/uname/boot_id/MAC, per-app SSAID, MediaDrm Widevine ID, Telephony IMEI/IMSI/ICCID/Carrier, Wi-Fi/BT, non-mock GPS, battery/timezone/display, anti-emulator stealth), optionally wipes target or all third-party app traces while preserving APKs & TraceAOSP CAs, and reboots cleanly so the new identity takes effect from early init.",
+      "inputSchema": {
+        "properties": {
+          "anti_emulator": {
+            "description": "Hide adb_enabled, development_settings_enabled, ro.kernel.qemu, test-keys, userdebug, init.svc.trace_mcpd from 3rd-party apps (default true)",
+            "type": "boolean"
+          },
+          "apply_battery": {
+            "description": "Simulate realistic non-100% discharging battery state on boot (default true)",
+            "type": "boolean"
+          },
+          "apply_display": {
+            "description": "Apply preset screen resolution & DPI via wm after boot (default false to keep emulator viewport crisp)",
+            "type": "boolean"
+          },
+          "carrier": {
+            "description": "Optional carrier name or MCC+MNC hint (e.g. 'China Mobile', '46000', 'T-Mobile', '310260')",
+            "type": "string"
+          },
+          "clean_mode": {
+            "description": "Trace cleanup mode: 'none' (default unless clean_packages provided), 'targets' (wipe clean_packages keeping APKs), or 'all_third_party' (wipe all 3rd-party app data + SDCard markers, keeping APKs & TraceAOSP CAs)",
+            "type": "string"
+          },
+          "clean_packages": {
+            "description": "Packages to wipe (pm clear + Keystore + /sdcard/Android/data/<pkg>; keeps APK installed)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "clean_sdcard_markers": {
+            "description": "Also purge hidden external-storage risk-SDK marker files/dirs when cleaning (default true)",
+            "type": "boolean"
+          },
+          "exempt_packages": {
+            "description": "Package names exempted from spoofing",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "gps_alt": {
+            "description": "Optional explicit GPS altitude override (meters)",
+            "type": "number"
+          },
+          "gps_enabled": {
+            "description": "Enable non-mock LocationManagerService GPS spoofing matching region or custom coordinates (default true)",
+            "type": "boolean"
+          },
+          "gps_lat": {
+            "description": "Optional explicit GPS latitude override",
+            "type": "number"
+          },
+          "gps_lon": {
+            "description": "Optional explicit GPS longitude override",
+            "type": "number"
+          },
+          "overrides": {
+            "description": "Optional JSON object overriding specific fields (model, brand, serial, imei, wifi_mac, bt_mac, wifi_ssid, widevine_id, adid, boot_id, locale, timezone, extra_props, etc.)",
+            "type": "object"
+          },
+          "preset": {
+            "description": "Real-device preset ID ('random', 'pixel5', 'pixel4a', 'pixel4xl', 'samsung_s21', 'samsung_s20', 'samsung_a52', 'xiaomi_mi11', 'xiaomi_mi10', 'redmi_note10pro', 'oneplus_9', 'oppo_findx2', 'vivo_x60'; default 'random')",
+            "type": "string"
+          },
+          "reboot": {
+            "description": "Gracefully reboot device so init loads the new identity from early boot (default true)",
+            "type": "boolean"
+          },
+          "region": {
+            "description": "Region/country code for carrier, locale, timezone & default GPS ('CN', 'US', 'JP', 'GB', 'SG', 'DE', 'KR', 'HK', 'TW', 'random'; defaults to preset's native region)",
+            "type": "string"
+          },
+          "save_as": {
+            "description": "Optional snapshot name (e.g. 'device_a') to save this generated profile for later switching",
+            "type": "string"
+          },
+          "scope": {
+            "description": "'all' (default: boot-level /dev/__properties__ + all 3rd-party apps) or 'targets' (spoof only target_packages)",
+            "type": "string"
+          },
+          "target_packages": {
+            "description": "Target package names when scope='targets' (or forced targets)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "wait_for_boot": {
+            "description": "When called through host MCP bridge with reboot=true, wait for reboot & reconnect automatically (default true)",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "device_new_identity"
+    },
+    {
+      "description": "Save, load/switch, list, or delete named device identity snapshots (e.g. switch back and forth between 'device_a' and 'device_b' to reproduce multi-device scenarios).",
+      "inputSchema": {
+        "properties": {
+          "action": {
+            "description": "'list', 'save', 'load', or 'delete'",
+            "type": "string"
+          },
+          "clean_mode": {
+            "description": "Optional cleanup on 'load': 'none' (default), 'targets', or 'all_third_party'",
+            "type": "string"
+          },
+          "clean_packages": {
+            "description": "Optional packages to wipe when loading a snapshot",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "clean_sdcard_markers": {
+            "description": "Also purge hidden SDCard markers when cleaning on load (default true)",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "Snapshot name (required for save/load/delete)",
+            "type": "string"
+          },
+          "reboot": {
+            "description": "Reboot after 'load' so init applies the loaded device identity (default true)",
+            "type": "boolean"
+          },
+          "wait_for_boot": {
+            "description": "When called through host MCP bridge with reboot=true, wait for reboot & reconnect automatically (default true)",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "device_profile_manage"
+    },
+    {
+      "description": "Disable TraceAOSP device profile spoofing, reset display/battery overrides, optionally clean app traces, and reboot back to stock device identity.",
+      "inputSchema": {
+        "properties": {
+          "clean_mode": {
+            "description": "Optional cleanup: 'none' (default), 'targets', or 'all_third_party'",
+            "type": "string"
+          },
+          "clean_packages": {
+            "description": "Optional packages to wipe",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "clean_sdcard_markers": {
+            "description": "Also purge hidden SDCard markers when cleaning (default true)",
+            "type": "boolean"
+          },
+          "reboot": {
+            "description": "Reboot to restore stock /dev/__properties__ & framework state (default true)",
+            "type": "boolean"
+          },
+          "wait_for_boot": {
+            "description": "When called through host MCP bridge with reboot=true, wait for reboot & reconnect automatically (default true)",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "device_profile_reset"
     }
   ]
 }

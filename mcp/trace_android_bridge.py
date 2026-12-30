@@ -1059,6 +1059,109 @@ def ensure_device_ready(auto_start: bool = AUTO_START) -> Tuple[bool, str]:
     )
 
 
+_REBOOT_PROFILE_TOOLS = {
+    "device_new_identity",
+    "device_profile_manage",
+    "device_profile_reset",
+}
+
+
+def _wait_for_device_reboot_and_reconnect(
+    serial: Optional[str], timeout_sec: float = 120.0
+) -> Dict[str, Any]:
+    """Wait for a reboot-scheduled TraceAOSP device (emulator or USB Pixel 2) to reboot,
+    finish sys.boot_completed=1, re-forward port 60149, and return live post-boot props."""
+    adb = find_adb()
+    if not adb:
+        return {"reboot_completed": False, "reconnect_error": "adb not found on host"}
+
+    start = time.monotonic()
+    target_serial = serial or pick_active_serial()
+    saw_down = False
+    issued_fallback_reboot = False
+
+    # Phase 1: Confirm the device actually begins rebooting (up to 15s).
+    while time.monotonic() - start < 15.0:
+        time.sleep(0.8)
+        health = check_mcp_health(DEFAULT_PORT, timeout=0.8)
+        if health is None:
+            saw_down = True
+            break
+        if target_serial:
+            rc, out, _ = run_cmd(
+                [adb, "-s", target_serial, "shell", "getprop", "sys.boot_completed"],
+                timeout=3.0,
+            )
+            if rc != 0 or out.strip() != "1":
+                saw_down = True
+                break
+        if not issued_fallback_reboot and (time.monotonic() - start) >= 4.0 and target_serial:
+            # Fallback in case svc power reboot was delayed on a headless emulator
+            log_err(f"Issuing fallback `adb -s {target_serial} reboot` for device profile switch...")
+            run_cmd([adb, "-s", target_serial, "reboot"], timeout=10.0)
+            issued_fallback_reboot = True
+
+    # Phase 2: Wait for adb online + sys.boot_completed=1 + trace_mcpd health.
+    deadline = start + timeout_sec
+    last_err = "timed out waiting for device reboot"
+    while time.monotonic() < deadline:
+        time.sleep(1.5)
+        devices = list_adb_devices()
+        online = [d["serial"] for d in devices if d.get("state") == "device"]
+        cur_serial = None
+        if target_serial and target_serial in online:
+            cur_serial = target_serial
+        elif online:
+            cur_serial = online[0]
+        if not cur_serial:
+            last_err = "device offline during reboot"
+            continue
+
+        rc, out, _ = run_cmd(
+            [adb, "-s", cur_serial, "shell", "getprop", "sys.boot_completed"],
+            timeout=5.0,
+        )
+        if rc != 0 or out.strip() != "1":
+            last_err = "waiting for sys.boot_completed=1"
+            continue
+
+        health = forward_mcp_port(cur_serial, DEFAULT_PORT, health_timeout=2.5)
+        if health:
+            props: Dict[str, str] = {}
+            for k in (
+                "ro.product.brand",
+                "ro.product.manufacturer",
+                "ro.product.model",
+                "ro.product.device",
+                "ro.build.fingerprint",
+                "ro.serialno",
+                "ro.build.tags",
+                "ro.build.type",
+                "persist.sys.timezone",
+                "persist.sys.locale",
+            ):
+                prc, pout, _ = run_cmd(
+                    [adb, "-s", cur_serial, "shell", "getprop", k],
+                    timeout=3.0,
+                )
+                if prc == 0:
+                    props[k] = pout.strip()
+            return {
+                "reboot_completed": True,
+                "saw_reboot_transition": saw_down,
+                "boot_elapsed_sec": round(time.monotonic() - start, 1),
+                "serial": cur_serial,
+                "post_boot_live_props": props,
+            }
+        last_err = "device booted; waiting for trace_mcpd on port 60149"
+
+    return {
+        "reboot_completed": False,
+        "boot_elapsed_sec": round(time.monotonic() - start, 1),
+        "reconnect_error": last_err,
+    }
+
+
 def forward_device_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
     ready, err = ensure_device_ready(auto_start=AUTO_START)
     if not ready:
@@ -1067,6 +1170,7 @@ def forward_device_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, 
             "content": [{"type": "text", "text": json.dumps({"error": err}, ensure_ascii=False)}],
         }
 
+    pre_serial = pick_active_serial()
     payload = json.dumps(
         {
             "jsonrpc": "2.0",
@@ -1084,7 +1188,29 @@ def forward_device_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, 
         with _NO_PROXY_OPENER.open(req, timeout=120.0) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
             if "result" in data:
-                return data["result"]
+                result = data["result"]
+                if (
+                    name in _REBOOT_PROFILE_TOOLS
+                    and arguments.get("wait_for_boot", True) is not False
+                    and isinstance(result, dict)
+                    and not result.get("isError")
+                    and isinstance(result.get("content"), list)
+                    and result["content"]
+                ):
+                    first = result["content"][0]
+                    if isinstance(first, dict) and first.get("type") == "text":
+                        try:
+                            parsed = json.loads(first.get("text", ""))
+                            if isinstance(parsed, dict) and parsed.get("reboot_scheduled") is True:
+                                log_err(
+                                    f"Tool '{name}' scheduled reboot; waiting for device to boot and reconnecting..."
+                                )
+                                boot_info = _wait_for_device_reboot_and_reconnect(pre_serial)
+                                parsed.update(boot_info)
+                                first["text"] = json.dumps(parsed, ensure_ascii=False, indent=2)
+                        except Exception:
+                            pass
+                return result
             if "error" in data:
                 return {
                     "isError": True,

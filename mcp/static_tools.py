@@ -854,17 +854,55 @@ def tool_emulator_pull_artifacts(
                             pulled.append(str(p))
 
     if remote_path:
-        local_dst = dest_dir / Path(remote_path).name
-        prc, _, perr = _run([adb, "-s", serial, "pull", remote_path, str(local_dst)], timeout=180.0)
-        if prc == 0:
-            if local_dst.is_dir():
-                for p in sorted(local_dst.rglob("*")):
-                    if p.is_file():
-                        pulled.append(str(p))
-            elif local_dst.is_file():
-                pulled.append(str(local_dst))
+        start_line = args.get("start_line")
+        end_line = args.get("end_line")
+        tail_lines = args.get("tail_lines")
+        has_slice = (start_line is not None) or (end_line is not None) or (tail_lines is not None)
+        if has_slice:
+            # Incremental line-range pull over `adb exec-out` (avoids pulling hundreds of MB of JSONL!).
+            safe_rpath = "'" + remote_path.replace("'", "'\\''") + "'"
+            if tail_lines is not None:
+                n = max(1, int(tail_lines))
+                shell_cmd = f"tail -n {n} {safe_rpath}"
+                suffix = f".tail{n}"
+            else:
+                s = max(1, int(start_line or 1))
+                if end_line is not None:
+                    e = max(s, int(end_line))
+                    shell_cmd = f"sed -n '{s},{e}p;{e + 1}q' {safe_rpath}"
+                    suffix = f".L{s}-{e}"
+                else:
+                    shell_cmd = f"tail -n +{s} {safe_rpath}"
+                    suffix = f".L{s}-end"
+            local_dst = dest_dir / (Path(remote_path).name + suffix)
+            try:
+                proc = subprocess.run(
+                    [adb, "-s", serial, "exec-out", "sh", "-c", shell_cmd],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=180.0,
+                )
+                if proc.returncode == 0:
+                    local_dst.write_bytes(proc.stdout)
+                    pulled.append(str(local_dst))
+                else:
+                    errors.append(
+                        f"incremental pull {remote_path} failed: {proc.stderr.decode('utf-8', errors='replace').strip()}"
+                    )
+            except Exception as exc:
+                errors.append(f"incremental pull {remote_path} failed: {exc}")
         else:
-            errors.append(f"pull {remote_path} failed: {perr.strip()}")
+            local_dst = dest_dir / Path(remote_path).name
+            prc, _, perr = _run([adb, "-s", serial, "pull", remote_path, str(local_dst)], timeout=180.0)
+            if prc == 0:
+                if local_dst.is_dir():
+                    for p in sorted(local_dst.rglob("*")):
+                        if p.is_file():
+                            pulled.append(str(p))
+                elif local_dst.is_file():
+                    pulled.append(str(local_dst))
+            else:
+                errors.append(f"pull {remote_path} failed: {perr.strip()}")
 
     if not package and not pull_session and not remote_path:
         return {
@@ -904,6 +942,9 @@ STATIC_HOST_TOOLS: List[Dict[str, Any]] = [
                 "session_dumps": {"type": "boolean", "description": "Pull active TraceAOSP session dumps/ (unpacked DEX, .so, asm_trace) and net/ pcaps (default false)"},
                 "session_dir": {"type": "string", "description": "Optional explicit on-device session_dir (defaults to active session)"},
                 "remote_path": {"type": "string", "description": "Optional arbitrary on-device file or directory path to pull"},
+                "start_line": {"type": "integer", "description": "Optional 1-based inclusive start line for fast incremental pull of remote_path (uses adb exec-out without pulling the full file)"},
+                "end_line": {"type": "integer", "description": "Optional 1-based inclusive end line for incremental pull of remote_path"},
+                "tail_lines": {"type": "integer", "description": "Optional last N lines to pull incrementally from remote_path (e.g. last 2000 lines of net/tls_flows.jsonl)"},
                 "dest_dir": {"type": "string", "description": "Optional local output directory (defaults to ~/TraceAOSP_Artifacts/<label>/)"},
             },
         },
