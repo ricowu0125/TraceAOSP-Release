@@ -53,6 +53,16 @@ Whenever dynamic execution or phone control is needed:
 3. **Installing a local APK**: Call `emulator_install_apk(apk_path=...)` — installs `.apk`,
    split-APK folders, `.apks`, or `.xapk` and returns the exact `package_name`.
 
+## 1.5 Mandatory Host-Side Analysis Rule (NEVER Analyze Logs or Captures on Device!)
+
+**STRICT RULE — ZERO EXCEPTIONS**:
+- **NEVER** read, search, parse, or analyze trace logs (`asm_trace_*.jsonl`, `native/`, `java/`, `modules.jsonl`, `jni_map.jsonl`) or network/packet captures (`net/tls_flows*.jsonl`, `net/packets.jsonl`, `*.pcap`) directly on the Android phone/emulator (neither via on-device `get_asm_trace`/`get_records`/`get_java_trace`/`get_tls_flows`/`net_get_packets`/`net_get_http_flows`/`search_all`/`slice_algo_trace`/`get_call_tree` nor via `adb shell`).
+- Commercial app traces routinely reach **hundreds of MB to 10+ GB**; on-device parsing wastes phone CPU/RAM and `get_asm_trace` automatically blocks files > 4 MB with `pull_required=true`.
+- **Mandatory 3-step pipeline for ALL captures and traces**:
+  1. **Record on device**: Configure hooks/capture (`trace_set_config`, `net_pcap_start`, `trace_add_hook`), trigger target action, stop capture/app (`net_pcap_stop`, `app_stop`), and check lightweight inventory ONLY (`get_summary`, `list_dumps`).
+  2. **Pull to local host**: Call **`emulator_pull_artifacts(session_logs=true)`** (pulls `native/`, `java/`, `net/` `.pcap`+`packets.jsonl`+`tls_flows*.jsonl`, `dumps/` `asm_trace_*.jsonl`+`.bin`+`.dex`, `modules.jsonl`, `jni_map.jsonl` into `~/TraceAOSP_Artifacts/<label>/session/`) or **`emulator_pull_artifacts(remote_path="...", delete_after_pull=true)`** for individual multi-GB trace files.
+  3. **Analyze 100% locally on host**: Run O(1)-RAM host analyzers (`scripts/analyze_asm_trace.py`, `scripts/taint_asm_trace.py`, `re_taint_trace`, `re_deobf_asm_trace`, `re_diff_samples`, `re_inspect_cpp_buffer`, local Python / `rg` / `tshark` / Wireshark).
+
 ## 2. Algorithm Reverse-Engineering 4-Level Escalation Ladder (Mandatory Discipline)
 
 For commercial App algorithm recovery, always run the **Static + Runtime Oracle + Local Python**
@@ -67,36 +77,46 @@ closed loop in strict order — **never jump straight to `asm_trace` on a top-le
   - `static_so_inspect(action="xref_rva", target_rva="0x...")` to trace ARM64 `ADRP+ADD/LDR` references from strings or S-box tables back to the exact `.text` function RVAs.
 - Form concrete hypotheses: candidate entry RVA, sub-functions, and descriptor struct layouts.
 
-### Level 2 — Runtime Ground Truth & Data-Driven Anchor
-- Capture real traffic passively first (`trace_set_config(target_package="<pkg>", profile="light", new_session=true)` + `net_pcap_start(target_package="<pkg>", save_pcap=true)` + `app_launch`).
+### Level 2 — Runtime Ground Truth Capture → Pull to Host
+- Capture real traffic passively on device first (`trace_set_config(target_package="<pkg>", profile="light", new_session=true)` + `net_pcap_start(target_package="<pkg>", save_pcap=true)` + `app_launch`).
 - Escalate network capture **only** when `net_pcap_stop()` / `net_diagnose_capture()` flags:
   - `QUIC_BYPASS` → `net_set_quic_block(enabled=true, target_package="<pkg>")`
   - `BUNDLED_TLS_NOT_HOOKED` → `trace_set_config(auto_hook_bundled_tls=true)`
   - `UNHOOKED_BUNDLED_TLS_LIB` → targeted hooks or MITM CA (`net_add_ca_cert` + `device_set_proxy`)
 - Collect `list_modules(pid)`, `list_jni_natives()`, and any unpacked DEX/`.so` (`dump_so`) to feed back into Level 1.
-- Use `slice_algo_trace(pid=..., target_hex="...", target_ascii="...", target_base64="...")` to backtrack a captured signature/ciphertext across threads and locate `first_seen` (prefer data-driven `target_*` over noisy raw `sink_seq` windows!).
+- **Pull ALL captures & logs to host first**: Call `emulator_pull_artifacts(session_logs=true)` and inspect `session/net/tls_flows*.jsonl`, `session/net/packets.jsonl`, `session/net/*.pcap`, `session/java/`, and `session/native/` **locally on the host** (Python / `tshark` / `rg`) to extract Ground-Truth requests/signatures and backtrack data across threads.
 
-### Level 3 — Function-Level Black-Box Bisection (Primary Workhorse)
-- Prefer `trace_add_hook(mode="call")` with **synchronous** `follow_ptrs` and `dump_mem_bytes_per_arg` (up to `65536B`) to capture complete paired `(pre_input, post_output, ret_mem, ptr_dumps[])` on candidate sub-functions in a single call — **zero `SIGSTOP` and zero `asm_trace` slowdown**:
+### Level 3 — Function-Level Black-Box Bisection → Pull to Host (Primary Workhorse)
+- Prefer `trace_add_hook(mode="call")` with **synchronous** `follow_ptrs` and `dump_mem_bytes_per_arg` (up to `65536B`) to record complete paired `(pre_input, post_output, ret_mem, ptr_dumps[])` on candidate sub-functions in a single call — **zero `SIGSTOP` and zero `asm_trace` slowdown**:
   - Example: `trace_add_hook(so_name="libsign.so", offset="0x2a47c4", mode="call", dump_mem_bytes=4096, dump_mem_bytes_per_arg=[64, 65536], follow_ptrs=[{"arg": 0, "offset": 16, "bytes": 1024, "len_offset": 12}])`
 - Use `mode="entry_only"` (zero-register-clobber) + `sample_rate` / `count_only=true` for hot loops or mid-function probes.
-- Bisect the pipeline stage by stage (serialization → compression → salting → encryption → encoding) until every intermediate buffer is verified.
+- After triggering the target action, call `emulator_pull_artifacts(session_logs=true)` and analyze `session/native/trace_pid_*.jsonl` **locally on the host** to bisect each stage (serialization → compression → salting → encryption → encoding).
 
 ### Level 4 — Instruction-Level `asm_trace` (Last Resort, Narrow Scope Only)
-- **ONLY** enable `mode="asm_trace"` on a narrowed core crypto / OLLVM-flattened / indirect-jump (`BR Xn`) sub-function — **NEVER** on a top-level business wrapper or huge UI/network entrypoint!
-- Safe emulator budget: `max_hits=1..20`, `max_instructions=5000..50000`, `max_duration_ms=2000`, `follow_calls="same_so"` (protected automatically by persistent W^X slot caching + 4000ms/10s duty-cycle throttle).
-- For S-box / table-lookup / whitebox routines, pass **`asm_trace_mem=true`** to capture exact `LDR`/`STR`/`LDP`/`STP`/`LDR Qn` effective addresses, values, and `.rodata`/`.data` static table offsets!
+- **ONLY** enable `mode="asm_trace"` on a narrowed core crypto / OLLVM-flattened / VM-interpreter / indirect-jump (`BR Xn`) sub-function — **NEVER** on a top-level business wrapper or huge UI/network entrypoint!
+- **Zero artificial window ceiling (multi-GB / 100M+ instruction ready)**: omits safe defaults (`max_instructions=20000`, `max_duration_ms=2000`), OR pass **`max_instructions=0`** (or any 64-bit count), **`max_duration_ms=0`** (unlimited wall-clock — also disables the duty-cycle throttle), and **`max_bytes_mb=0`** (unlimited file size — streams via 1 MB write buffer + 2 MB W^X exec pool with up to 8 pool resets / ~838K unique PCs, and stops cleanly with `stop_reason="disk_full"` only if Android storage returns `ENOSPC`). On any finite budget stop, `footer`/`asm_trace_done` emits exact `resume_pc` + `resume_offset`. All offline analyzers (`get_asm_trace(format="summary")`, `re_taint_trace`, `re_deobf_asm_trace`, `analyze_asm_trace.py`) run in **O(1) bounded memory** on 10 GB+ files.
+- System-level in-core AOSP tracing advantages (zero Frida, zero root, zero `ptrace`, strict `W^X` — never RWX):
+  - **`asm_trace_mem=true`**: captures exact GPR + NEON `Q/D/S` Load/Store effective addresses, values, and automatic **`stack`/`module`/`heap` memory region classification** + `.rodata`/`.data` static table RVAs.
+  - **Precise window slicing**: `stop_offset="0x..."` stops immediately upon reaching a target RVA and resumes natively; `log_range={"start_offset":"0x...","end_offset":"0x..."}` steps faithfully everywhere while serializing JSONL only inside the target code window.
+  - **Full SIMD `q0..q31` register diffs**, **Linux ARM64 `SVC #0` syscall decoding** (name, args, path, ret), and **automatic ELF `.dynsym` + Android JNI `JNINativeInterface` vtable symbol resolution** with readable libc/JNI arg string & hex previews.
+  - **Thread & instance isolation**: `filter_tid`, `lock_first_tid=true`, and `reg_filter={"reg":"x24","min":"0x...","max":"0x..."}` prevent multi-thread / multi-WASM-instance interleaving.
+  - **Periodic & dispatch memory snapshots**: `mem_samples=[{"reg":"x24","offset":0,"len":64,"at_offset":"0x7d7158"}]` + `ring_buffer_size` (tail-of-execution RAM ring up to `65536` insns) + `dump_mem_bytes`/`follow_ptrs` entry memory (`type="entry_mem"`).
+  - **Mid-function `BL` return site safe**: automatically handles `lr == target_addr` (`lr_equals_entry`) without stopping at 1 instruction!
 
-### Hard Red Line for Large Traces (Summarize/Denoise First, Then Inspect Raw Slices!)
-- **NEVER** page sequentially through `get_asm_trace(format="text")` when a trace has **`> 500` instructions** (reading thousands of raw assembly lines floods LLM context and induces hallucination).
-- **Mandatory 2-step workflow** (preserves full raw-instruction accuracy for precision reading while preventing blind paging):
-  1. Call **`get_asm_trace(format="summary")`** first — inspects `total_instructions`, `is_complete` / `truncated_warning`, `ext_calls`, `hot_pcs` (OLLVM dispatchers/loops), `crypto_windows`, and `mem_table_reads` in one compact JSON response. For heavily OLLVM-flattened traces, pull locally (`emulator_pull_artifacts(session_dumps=true)`) and run **`re_deobf_asm_trace(file=...)`** (or `python3 scripts/analyze_asm_trace.py <trace.jsonl>`) to strip flattening dispatchers and fold loops into a 50–150 line data-transform skeleton.
-  2. Once the exact hot range (`start_i..end_i`) is isolated, read the exact raw instructions & register diffs with `get_asm_trace(format="text"|"json", cursor=<start_i>, limit=120)`.
+### Hard Red Line for Large Traces (Pull to Host First → Summarize/Denoise/Taint Locally!)
+- **NEVER** analyze `asm_trace_*.jsonl` on the Android device (never page through on-device `get_asm_trace`!).
+- **Mandatory 2-step host workflow** (O(1) RAM even on 10–20 GB traces):
+  1. **Pull to host first**: Call `emulator_pull_artifacts(session_logs=true)` (or `emulator_pull_artifacts(remote_path="<trace_path>", delete_after_pull=true)` after checking `list_dumps()`).
+  2. **Summarize / Taint / Deobfuscate locally on host**, then inspect narrow local slices:
+     - **`python3 scripts/analyze_asm_trace.py <local_trace.jsonl> --json`**: O(1)-RAM digest of `total_instructions`, `is_complete`, `ext_calls` (with resolved ELF/JNI symbols), `hot_pcs`, `crypto_windows`, `basic_block_loops`, and `mem_table_reads` (or `--export-compact out.log` for single-line logs).
+     - **`re_taint_trace(file="<local_trace.jsonl>", target="x0"|"mem:0x...:16", direction="backward"|"forward")`** (or CLI `python3 scripts/taint_asm_trace.py`): O(1)-RAM streaming forward & reverse-chunked backward ARM64 taint slicing (tracks GPR + SIMD + region-tagged memory + S-box lookup index taint + `memcpy`/JNI/SVC!).
+     - **`re_deobf_asm_trace(file="<local_trace.jsonl>")`**: two-pass bounded-RAM OLLVM dispatcher stripping + RLE loop folding into a 50–150 line skeleton.
+     - Once the exact step window (`start_i..end_i`) is isolated, inspect ONLY those narrow lines locally on the host.
 
 ### Anti-False-Negative Guardrail (Never Misread Empty Results)
 Whenever `get_records`, `get_java_trace`, `follow_ptrs`, or `get_asm_trace` returns **0 records or empty fields**, **DO NOT conclude** *"the function was not called / pointer is null / algorithm is elsewhere"*! Always verify:
-1. Read the auto-attached `diagnostic` block in `get_records` / `get_java_trace` / `get_asm_trace`.
-2. Call `trace_list_hooks()` / `trace_list_java_hooks()` — check `status`, `armed_pids`, `alive_pids`, `hits_logged`, `exhausted` (`max_hits` reached), and `failed_reasons`.
+1. Read the auto-attached `diagnostic` block in `get_records` / `get_java_trace` / `get_asm_trace` (includes `recent_exit_info` to surface `APP CRASH(NATIVE)`).
+2. Call `trace_list_hooks()` / `trace_list_java_hooks()` — check `status`, `armed_now`, `dead_armed_pids`, `hits_by_pid`, `hits_alive`, `target_addr_by_pid`, `exhausted` (per-PID!), and `failed_reasons`.
 3. Call `list_processes()` — confirm whether the target app spawned a sibling/child process or restarted under a new PID.
 4. Check `use_gate` (is `.gate` open?), `truncated_at` / `truncated_mem`, and `asm_trace_throttled` events.
 
@@ -109,11 +129,10 @@ For multi-layer obfuscated algorithms (e.g. `x-mini`, `x-s`, `x-medusa`, `x-argu
 
 ## 3. Passive Packet Capture & Visual Driving Reference
 
-- `net_get_http_flows()`: decodes HTTP/1.x + HTTP/2 HPACK/Huffman + gzip/deflate. On large sessions use `summary_only=true`, `header_filter=["x-argus","authorization"]`, `fields=[...]`, or `max_body_bytes=0`.
-- `get_tls_flows()`: reads across auto-rotated `net/tls_flows*.jsonl` (`max_tls_log_mb=64` MB default) with `start_line`/`end_line`/`tail=true`, or pull slices via `emulator_pull_artifacts(remote_path=..., tail_lines=...)`.
+- **Packet/TLS Capture → Pull to Host**: Record via `trace_set_config(profile="light")` + `net_pcap_start(save_pcap=true)` → stop via `net_pcap_stop()` → **ALWAYS call `emulator_pull_artifacts(session_logs=true)`** to pull `net/*.pcap`, `net/packets.jsonl`, and `net/tls_flows*.jsonl` onto host disk, then analyze locally (Python / `tshark` / Wireshark). Do NOT run `net_get_http_flows`, `net_get_packets`, or `get_tls_flows` to analyze traffic on the Android device.
 - `device_screenshot()`: compact JPEG (`max_width=720`) inline by default; pass `return_image=false` for path-only or `format="png", max_width=0` for full-res lossless.
 - `device_interactive_elements()` + `device_interact()` (prefer over legacy `device_ui_tree`): zero-conflict Accessibility daemon (~5–40 ms), multi-window, live-video safe.
-- `read_memory(pid, address|so_name+offset, length=..., disasm=true)`: reads up to `65536B` live runtime memory with Android 11 TBI (`0xb4...`) untagging; for static disk `.so` analysis prefer `ida-mcp`/`rea` or `static_so_inspect`.
+- `read_memory(pid, address|so_name+offset, length=..., disasm=true)`: inline reads up to `65536B` live runtime memory with Android 11 TBI (`0xb4...`) untagging; pass **`pattern_hex` / `pattern_ascii`** to search up to **`16 MB`** (e.g. WASM linear memory) returning compact match addresses + previews, or **`save_to_file=true`** to dump up to `16 MB` raw binary to `<session>/dumps/`. For static disk `.so` analysis prefer `ida-mcp`/`rea` or `static_so_inspect`.
 
 ## 4. One-Click New Device ("一键新机") Workflow
 

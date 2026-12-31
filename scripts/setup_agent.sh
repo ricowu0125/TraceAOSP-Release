@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One-command setup for AI Agent users (Antigravity / agy, Claude Code, Cursor, Codex):
 #   1. Registers the always-online Auto-Wake Stdio MCP Bridge (`mcp/trace_android_bridge.py`)
-#      so the Agent sees all 66 tools (13 host/static/RE-macro + 53 on-device TraceAOSP tools,
+#      so the Agent sees all 67 tools (14 host/static/RE-macro + 53 on-device TraceAOSP tools,
 #      or a focused subset when TRACEAOSP_TOOL_PROFILE=re|automation is explicitly configured)
 #      even BEFORE the emulator is running, and can proactively boot TraceAOSP_ARM64!
 #   2. Installs/syncs the `trace-android` Agent Skill (`SKILL.md`) across Antigravity,
@@ -213,7 +213,7 @@ init_r = json.loads(lines[0])["result"]
 tools = json.loads(lines[1])["result"]["tools"]
 host_tools = [t["name"] for t in tools if t["name"].startswith(("emulator_", "static_", "re_"))]
 print(f"  Bridge OK: server={init_r['serverInfo']} total_tools={len(tools)} host_tools={host_tools}")
-assert len(host_tools) == 13 and len(tools) >= 66
+assert len(host_tools) == 14 and len(tools) >= 67
 PY
 
 echo "[4/4] Checking TraceAOSP AVD image status ..."

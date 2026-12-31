@@ -8,10 +8,10 @@ Why this bridge exists:
   a direct HTTP MCP config fails to connect and exposes 0 tools.
 
   This always-online local Stdio MCP server:
-    1. Immediately exposes 13 host lifecycle/static/RE-macro tools (emulator_*, static_*,
-       re_diff_samples, re_inspect_cpp_buffer, re_deobf_asm_trace) plus all 53 on-device
-       TraceAOSP tools (= 66 tools total in default TRACEAOSP_TOOL_PROFILE=full) from an
-       offline schema snapshot (refreshed automatically whenever the device connects).
+    1. Immediately exposes 14 host lifecycle/static/RE-macro tools (emulator_*, static_*,
+       re_diff_samples, re_inspect_cpp_buffer, re_deobf_asm_trace, re_taint_trace) plus all
+       53 on-device TraceAOSP tools (= 67 tools total in default TRACEAOSP_TOOL_PROFILE=full)
+       from an offline schema snapshot (refreshed automatically whenever the device connects).
     2. Optional opt-in TRACEAOSP_TOOL_PROFILE=re|automation narrows tools/list exposure
        for smaller/weaker models while keeping default 'full' 100% intact for frontier LLMs
        (tools/call always allows every tool regardless of profile).
@@ -76,6 +76,7 @@ _PROFILE_RE_ALLOW = {
     "re_diff_samples",
     "re_inspect_cpp_buffer",
     "re_deobf_asm_trace",
+    "re_taint_trace",
     # On-device RE core (~25): discovery, hooks, forensics, capture, essential UI + anti-fraud reset
     "device_info",
     "list_processes",
@@ -1189,6 +1190,7 @@ HOST_DISPATCH = {
     "re_diff_samples": static_tools.tool_re_diff_samples,
     "re_inspect_cpp_buffer": static_tools.tool_re_inspect_cpp_buffer,
     "re_deobf_asm_trace": static_tools.tool_re_deobf_asm_trace,
+    "re_taint_trace": static_tools.tool_re_taint_trace,
 }
 
 
@@ -1648,13 +1650,20 @@ def build_instructions() -> str:
     _, dev_instr = load_offline_device_schema()
     host_prefix = (
         "TraceAOSP Host Auto-Wake Bridge is active (always-online even before the emulator boots).\n"
-        "Host lifecycle tools:\n"
+        "MANDATORY HOST-SIDE ANALYSIS RULE (NEVER ANALYZE LOGS OR PACKET CAPTURES ON DEVICE):\n"
+        "  - NEVER read, grep, parse, or analyze trace logs (asm_trace_*.jsonl, native/, java/, modules.jsonl, jni_map.jsonl) "
+        "or packet/TLS captures (net/tls_flows*.jsonl, net/packets.jsonl, *.pcap) directly on the Android device "
+        "(neither via on-device get_asm_trace/get_records/get_java_trace/get_tls_flows/net_get_packets/net_get_http_flows/search_all/slice_algo_trace/get_call_tree nor via adb shell).\n"
+        "  - ALWAYS pull ALL trace logs, instruction traces, and network captures onto the local host FIRST via "
+        "emulator_pull_artifacts(session_logs=true) or emulator_pull_artifacts(remote_path=...), then run ALL log/packet/HTTP/TLS/OLLVM/taint analysis locally on the host "
+        "(re_taint_trace, re_deobf_asm_trace, scripts/analyze_asm_trace.py, scripts/taint_asm_trace.py, local Python/ripgrep/tshark/Wireshark).\n"
+        "Host lifecycle & pull tools:\n"
         "  - Call emulator_status() to check whether our custom TraceAOSP_ARM64 emulator/device is running.\n"
         "  - Call emulator_start() to proactively boot our custom-compiled TraceAOSP Android 11 system and forward port 60149 "
         "(calling any on-device tool also auto-wakes TraceAOSP_ARM64 automatically when installed).\n"
         "  - Call emulator_install_release() if the TraceAOSP system image is not installed or needs an upgrade.\n"
         "  - Call emulator_install_apk(apk_path=...) to install any local .apk / .apks / .xapk onto the phone.\n"
-        "  - Call emulator_pull_artifacts(package=..., session_dumps=true) to pull APKs, unpacked DEX, and dumped .so onto host disk.\n"
+        "  - Call emulator_pull_artifacts(session_logs=true) to pull the ENTIRE active session (native/, java/, net/ pcaps+tls+packets, dumps/ asm_trace+so+dex, modules.jsonl, jni_map.jsonl) onto host disk BEFORE any analysis, or emulator_pull_artifacts(package=..., extract_libs=true) for APKs/.so.\n"
         "  - For static analysis of pulled APKs/DEX/.so: if the `rea` MCP server is available, prefer `rea` for F5 pseudo-code & Xrefs; otherwise use built-in static_dex_search, static_dex_decompile (JADX CLI single-class), and static_so_inspect (ELF64/ELF32 symbols/strings/objdump) with zero GUI.\n"
         "  - Call emulator_devices(select_serial=...) to switch between an emulator and a physical TraceAOSP phone (e.g. Pixel 2).\n"
         "MANDATORY LIFECYCLE RULE:\n"

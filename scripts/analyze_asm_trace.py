@@ -2,7 +2,7 @@
 """
 Fast zero-dependency offline analyzer for large TraceAOSP `asm_trace_*.jsonl` files.
 
-Digests 50k-200k+ instruction JSONL traces in ~1 second on the host so LLMs never need
+Digests multi-GB / 100M+ instruction JSONL traces in constant O(1) memory on the host so LLMs never need
 to manually page through raw assembly lines:
   - Trace metadata & completion status (header/footer, stop_reason, truncated_warning)
   - Chronological & grouped external calls (`CALL_EXT`)
@@ -143,18 +143,23 @@ def analyze_asm_trace_file(
 
     def flush_bucket() -> None:
         nonlocal cur_bucket_total, cur_bucket_bitwise, cur_bucket_pcs, cur_bucket_sample
-        if cur_bucket_total > 0:
+        if cur_bucket_total > 0 and cur_bucket_bitwise >= 16:
             ratio = round(cur_bucket_bitwise / float(cur_bucket_total), 3)
-            buckets.append(
-                {
-                    "start_i": cur_bucket_idx * bucket_size,
-                    "end_i": cur_bucket_idx * bucket_size + cur_bucket_total,
-                    "bitwise_ops": cur_bucket_bitwise,
-                    "bitwise_ratio": ratio,
-                    "unique_pcs": len(cur_bucket_pcs),
-                    "sample_loc": cur_bucket_sample,
-                }
-            )
+            item = {
+                "start_i": cur_bucket_idx * bucket_size,
+                "end_i": cur_bucket_idx * bucket_size + cur_bucket_total,
+                "bitwise_ops": cur_bucket_bitwise,
+                "bitwise_ratio": ratio,
+                "unique_pcs": len(cur_bucket_pcs),
+                "sample_loc": cur_bucket_sample,
+            }
+            # Keep strictly bounded top-32 buckets in RAM so 10GB+ traces stay O(1) memory.
+            if len(buckets) < 32:
+                buckets.append(item)
+            else:
+                min_idx = min(range(len(buckets)), key=lambda idx: (buckets[idx]["bitwise_ratio"], buckets[idx]["bitwise_ops"]))
+                if (ratio, cur_bucket_bitwise) > (buckets[min_idx]["bitwise_ratio"], buckets[min_idx]["bitwise_ops"]):
+                    buckets[min_idx] = item
         cur_bucket_total = 0
         cur_bucket_bitwise = 0
         cur_bucket_pcs = set()
@@ -182,13 +187,15 @@ def analyze_asm_trace_file(
             if typ == "ext_call":
                 so = str(row.get("so") or "")
                 off = str(row.get("off") or row.get("target") or "")
+                sym = str(row.get("sym") or "")
                 step_i = int(row.get("i") or 0)
-                key = (so, off)
+                key = (so, sym or off)
                 g = ext_grouped.get(key)
                 if g is None:
                     g = {
                         "so": so,
                         "off": off,
+                        "sym": sym,
                         "count": 0,
                         "first_i": step_i,
                         "last_i": step_i,
@@ -203,7 +210,7 @@ def analyze_asm_trace_file(
                         {
                             "i": step_i,
                             "d": row.get("d", 0),
-                            "loc": f"{so}+{off}" if so else off,
+                            "loc": f"{sym} ({so}+{off})" if sym else (f"{so}+{off}" if so else off),
                             "arg0": row.get("x0") or row.get("r0"),
                             "arg1": row.get("x1") or row.get("r1"),
                             "ret": row.get("ret"),
@@ -396,18 +403,94 @@ def format_text_report(rep: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def export_compact_trace_file(src_path: Path, dst_path: Path) -> int:
+    """Convert a TraceAOSP asm_trace_*.jsonl file into a concise single-line instruction log."""
+    written = 0
+    with open(src_path, "r", encoding="utf-8", errors="replace") as fin, open(
+        dst_path, "w", encoding="utf-8"
+    ) as fout:
+        for line in fin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            typ = row.get("type")
+            if typ == "insn":
+                so = row.get("so") or "unknown"
+                pc = row.get("pc") or "0x0"
+                off = row.get("off") or pc
+                op = row.get("op") or ""
+                asm_s = row.get("asm") or f"op:{op}"
+                ann_parts: List[str] = []
+                chg = row.get("chg")
+                if isinstance(chg, dict):
+                    for k, v in chg.items():
+                        ann_parts.append(f"{k}={v}")
+                mem = row.get("mem")
+                if isinstance(mem, dict):
+                    mop = "mem_w" if mem.get("op") == "W" else "mem_r"
+                    mp = f"{mop}[{mem.get('addr')}:{mem.get('sz')}]"
+                    if "val" in mem:
+                        mp += f"={mem['val']}"
+                    if "val2" in mem:
+                        mp += f",{mem['val2']}"
+                    ann_parts.append(mp)
+                ann = ("; " + " ".join(ann_parts)) if ann_parts else ""
+                fout.write(f"[{so}] {pc}!{off} {asm_s}{ann}\n")
+                written += 1
+            elif typ == "ext_call":
+                so = row.get("so") or "unknown"
+                off = row.get("off") or row.get("target") or "0x0"
+                sym = row.get("sym") or ""
+                lbl = f"{sym} ({so}!{off})" if sym else f"{so}!{off}"
+                extra = []
+                for fk in ("a0_str", "a1_str", "a2_str", "a3_str", "out_str", "ret_str"):
+                    if row.get(fk):
+                        extra.append(f'{fk}="{row[fk]}"')
+                ex_s = (" " + " ".join(extra)) if extra else ""
+                fout.write(
+                    f"[CALL] {lbl} (x0={row.get('x0') or row.get('r0')}, "
+                    f"x1={row.get('x1') or row.get('r1')}) -> ret={row.get('ret')}{ex_s}\n"
+                )
+                written += 1
+            elif typ == "svc":
+                sname = row.get("name") or "syscall"
+                spath = f' path="{row["path"]}"' if row.get("path") else ""
+                fout.write(
+                    f"[SVC] #{row.get('nr')} {sname}(x0={row.get('x0')}, x1={row.get('x1')}, "
+                    f"x2={row.get('x2')}) -> ret={row.get('ret')}{spath}\n"
+                )
+                written += 1
+            elif typ == "mem_sample":
+                fout.write(
+                    f"[MEM_SAMPLE] i={row.get('i')} {row.get('reg')}{int(row.get('offset', 0)):+d} "
+                    f"@{row.get('addr')} ({row.get('len')}B) = {row.get('hex')}\n"
+                )
+                written += 1
+    return written
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Offline analyzer for TraceAOSP asm_trace_*.jsonl")
     ap.add_argument("trace_file", help="Path to local asm_trace_*.jsonl file")
     ap.add_argument("--json", action="store_true", help="Emit JSON output")
     ap.add_argument("--top", type=int, default=20, help="Top-N entries for hotspots/loops/tables")
     ap.add_argument("--bucket", type=int, default=256, help="Instruction window size for crypto density")
+    ap.add_argument("--export-compact", type=str, default="", help="Export concise single-line instruction trace log")
     args = ap.parse_args()
 
     p = Path(args.trace_file).expanduser().resolve()
     if not p.is_file():
         sys.stderr.write(f"ERROR: file not found: {p}\n")
         return 1
+    if args.export_compact:
+        out_p = Path(args.export_compact).expanduser().resolve()
+        cnt = export_compact_trace_file(p, out_p)
+        print(f"Exported {cnt} compact trace lines to {out_p}")
+        return 0
     rep = analyze_asm_trace_file(p, top_n=args.top, bucket_size=args.bucket)
     if args.json:
         print(json.dumps(rep, indent=2, ensure_ascii=False))

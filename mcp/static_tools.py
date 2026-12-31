@@ -1183,18 +1183,36 @@ def _http_pull_trace_path(
     entries = meta.get("entries") or []
     is_dir = meta.get("type") == "dir"
     pulled_files: List[str] = []
+    chunk_bytes = 8 * 1024 * 1024  # 8 MB O(1)-RAM chunks so 10GB+ trace files pull cleanly
     for ent in entries:
         epath = ent.get("path")
         erel = ent.get("rel") or Path(epath).name
+        esize = int(ent.get("size") or 0)
         if not epath:
             continue
         target_local = (local_dst / erel) if is_dir else local_dst
-        read_url = f"{base_url}/fs/read?{urllib.parse.urlencode({'path': epath})}"
+        target_local.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with _NO_PROXY_OPENER.open(read_url, timeout=180.0) as resp:
-                data = resp.read()
-            target_local.parent.mkdir(parents=True, exist_ok=True)
-            target_local.write_bytes(data)
+            if esize > chunk_bytes:
+                with open(target_local, "wb") as out_fh:
+                    off = 0
+                    while off < esize:
+                        read_url = f"{base_url}/fs/read?{urllib.parse.urlencode({'path': epath, 'offset': off, 'length': chunk_bytes})}"
+                        with _NO_PROXY_OPENER.open(read_url, timeout=300.0) as resp:
+                            part = resp.read()
+                        if not part:
+                            break
+                        out_fh.write(part)
+                        off += len(part)
+            else:
+                read_url = f"{base_url}/fs/read?{urllib.parse.urlencode({'path': epath})}"
+                with _NO_PROXY_OPENER.open(read_url, timeout=300.0) as resp:
+                    with open(target_local, "wb") as out_fh:
+                        while True:
+                            buf = resp.read(1024 * 1024)
+                            if not buf:
+                                break
+                            out_fh.write(buf)
             pulled_files.append(str(target_local))
         except Exception as exc:
             return pulled_files, f"HTTP fallback read {epath} failed: {exc}"
@@ -1212,9 +1230,11 @@ def tool_emulator_pull_artifacts(
         return {"ok": False, "error": "No online adb device/emulator found."}
 
     package = (args.get("package") or "").strip()
+    pull_session_logs = bool(args.get("session_logs", False))
     pull_session = bool(args.get("session_dumps", False))
     remote_path = (args.get("remote_path") or "").strip()
     extract_libs = bool(args.get("extract_libs", False))
+    delete_after_pull = bool(args.get("delete_after_pull", False))
     dest_raw = (args.get("dest_dir") or "").strip()
 
     label = package or (Path(active_session).name if active_session else "device")
@@ -1225,7 +1245,34 @@ def tool_emulator_pull_artifacts(
     pulled: List[str] = []
     extracted_sos: List[str] = []
     errors: List[str] = []
+    deleted_remote: List[str] = []
     used_http_fallback = False
+
+    def _pull_remote_item(rpath: str, local_target: Path, timeout_s: float = 1800.0) -> bool:
+        nonlocal used_http_fallback
+        local_target.parent.mkdir(parents=True, exist_ok=True)
+        # Avoid adb pull nesting dir/dir when re-pulling into an already-existing directory.
+        adb_dst = local_target.parent if local_target.is_dir() else local_target
+        prc, pout, perr = _run_adb(adb, serial, ["pull", rpath, str(adb_dst)], timeout=timeout_s)
+        if prc == 0:
+            if local_target.is_dir():
+                for p in sorted(local_target.rglob("*")):
+                    if p.is_file():
+                        pulled.append(str(p))
+            elif local_target.is_file():
+                pulled.append(str(local_target))
+            return True
+        if rpath.startswith("/data/local/trace_aosp"):
+            hpulled, herr = _http_pull_trace_path(mcp_port, rpath, local_target)
+            if hpulled:
+                used_http_fallback = True
+                pulled.extend(hpulled)
+                return True
+            if herr and "not_found" not in herr and "stat_failed" not in herr:
+                errors.append(f"pull {rpath} failed: {(perr or pout).strip()}; {herr}")
+            return False
+        errors.append(f"pull {rpath} failed: {(perr or pout).strip()}")
+        return False
 
     if package:
         rc, out, err = _run_adb(adb, serial, ["shell", "pm", "path", package], timeout=15.0)
@@ -1240,7 +1287,7 @@ def tool_emulator_pull_artifacts(
                     continue
                 rpath = line[len("package:") :].strip()
                 local_apk = apk_dir / Path(rpath).name
-                prc, _, perr = _run_adb(adb, serial, ["pull", rpath, str(local_apk)], timeout=180.0)
+                prc, _, perr = _run_adb(adb, serial, ["pull", rpath, str(local_apk)], timeout=300.0)
                 if prc == 0 and local_apk.is_file():
                     pulled.append(str(local_apk))
                     if extract_libs and zipfile.is_zipfile(local_apk):
@@ -1255,7 +1302,19 @@ def tool_emulator_pull_artifacts(
                 else:
                     errors.append(f"pull {rpath} failed: {perr.strip()}")
 
-    if pull_session:
+    if pull_session_logs:
+        sdir = (args.get("session_dir") or active_session or "").strip()
+        if not sdir:
+            errors.append("No active session_dir found to pull session logs from.")
+        else:
+            sess_local = dest_dir / "session"
+            sess_local.mkdir(parents=True, exist_ok=True)
+            for sub in ("native", "java", "net", "dumps"):
+                _pull_remote_item(f"{sdir}/{sub}", sess_local / sub, timeout_s=1800.0)
+            for top_f in ("modules.jsonl", "jni_map.jsonl"):
+                _pull_remote_item(f"{sdir}/{top_f}", sess_local / top_f, timeout_s=600.0)
+
+    if pull_session and not pull_session_logs:
         sdir = (args.get("session_dir") or active_session or "").strip()
         if not sdir:
             errors.append("No active session_dir found to pull dumps from.")
@@ -1263,17 +1322,7 @@ def tool_emulator_pull_artifacts(
             dumps_local = dest_dir / "session_dumps"
             dumps_local.mkdir(parents=True, exist_ok=True)
             for sub in ("dumps", "net"):
-                rsub = f"{sdir}/{sub}"
-                prc, _, _ = _run_adb(adb, serial, ["pull", rsub, str(dumps_local)], timeout=180.0)
-                if prc == 0 and (dumps_local / sub).exists():
-                    for p in sorted((dumps_local / sub).rglob("*")):
-                        if p.is_file():
-                            pulled.append(str(p))
-                elif rsub.startswith("/data/local/trace_aosp"):
-                    hpulled, _ = _http_pull_trace_path(mcp_port, rsub, dumps_local / sub)
-                    if hpulled:
-                        used_http_fallback = True
-                        pulled.extend(hpulled)
+                _pull_remote_item(f"{sdir}/{sub}", dumps_local / sub, timeout_s=1800.0)
 
     if remote_path:
         start_line = args.get("start_line")
@@ -1299,7 +1348,7 @@ def tool_emulator_pull_artifacts(
             local_dst = dest_dir / (Path(remote_path).name + suffix)
             adb_ok = False
             adb_err = ""
-            brc, bout, berr = _run_adb_bytes(adb, serial, ["exec-out", "sh", "-c", shell_cmd], timeout=180.0)
+            brc, bout, berr = _run_adb_bytes(adb, serial, ["exec-out", "sh", "-c", shell_cmd], timeout=300.0)
             if brc == 0 and (bout or not berr):
                 local_dst.write_bytes(bout)
                 pulled.append(str(local_dst))
@@ -1322,29 +1371,17 @@ def tool_emulator_pull_artifacts(
                     errors.append(f"incremental pull {remote_path} failed: {adb_err}")
         else:
             local_dst = dest_dir / Path(remote_path).name
-            prc, pout, perr = _run_adb(adb, serial, ["pull", remote_path, str(local_dst)], timeout=180.0)
-            if prc == 0:
-                if local_dst.is_dir():
-                    for p in sorted(local_dst.rglob("*")):
-                        if p.is_file():
-                            pulled.append(str(p))
-                elif local_dst.is_file():
-                    pulled.append(str(local_dst))
-            elif remote_path.startswith("/data/local/trace_aosp"):
-                hpulled, herr = _http_pull_trace_path(mcp_port, remote_path, local_dst)
-                if hpulled:
-                    used_http_fallback = True
-                    pulled.extend(hpulled)
-                else:
-                    adb_msg = (perr or pout).strip()
-                    errors.append(f"pull {remote_path} failed: {adb_msg}; {herr}")
-            else:
-                errors.append(f"pull {remote_path} failed: {(perr or pout).strip()}")
+            if _pull_remote_item(remote_path, local_dst, timeout_s=1800.0):
+                if delete_after_pull and remote_path.startswith("/data/local/trace_aosp/sessions/") and ".." not in remote_path:
+                    safe_del = "'" + remote_path.replace("'", "'\\''") + "'"
+                    drc, _, _ = _run_adb(adb, serial, ["shell", "rm", "-rf", safe_del], timeout=30.0)
+                    if drc == 0:
+                        deleted_remote.append(remote_path)
 
-    if not package and not pull_session and not remote_path:
+    if not package and not pull_session and not pull_session_logs and not remote_path:
         return {
             "ok": False,
-            "error": "Specify at least one of: 'package', 'session_dumps=true', or 'remote_path'.",
+            "error": "Specify at least one of: 'session_logs=true', 'session_dumps=true', 'package', or 'remote_path'.",
         }
 
     out_res: Dict[str, Any] = {
@@ -1357,10 +1394,13 @@ def tool_emulator_pull_artifacts(
         "extracted_sos": extracted_sos[:60],
         "errors": errors,
         "hint": (
-            "Local files are now ready for static analysis: prefer `rea` MCP (inspect_android_package / open_binary / "
-            "procedure_pseudo_code) if available, or use static_dex_search / static_dex_decompile / static_so_inspect."
+            "Files are now on the local host. Perform ALL trace log, asm_trace, TLS, and packet analysis LOCALLY on host: "
+            "scripts/analyze_asm_trace.py, scripts/taint_asm_trace.py, re_taint_trace, re_deobf_asm_trace, local Python/tshark/Wireshark, "
+            "or static tools (rea / static_dex_* / static_so_inspect). Do NOT analyze logs on the Android device."
         ),
     }
+    if deleted_remote:
+        out_res["deleted_remote"] = deleted_remote
     if used_http_fallback:
         out_res["transport"] = "trace_mcpd_http_fallback"
     return out_res
@@ -1902,7 +1942,7 @@ def _arm64_classify_skeleton(op: int) -> str:
 
 
 def tool_re_deobf_asm_trace(args: Dict[str, Any]) -> Dict[str, Any]:
-    """Deterministic OLLVM dispatcher stripper, loop RLE folder & high-SNR data-transform skeletonizer."""
+    """Two-pass bounded-RAM OLLVM dispatcher stripper, loop RLE folder & high-SNR data-transform skeletonizer."""
     raw_file = str(args.get("file") or "").strip()
     if not raw_file:
         return {"ok": False, "error": "'file' (local path to pulled asm_trace_*.jsonl) is required."}
@@ -1913,17 +1953,22 @@ def tool_re_deobf_asm_trace(args: Dict[str, Any]) -> Dict[str, Any]:
     max_lines = max(20, min(400, int(args.get("max_skeleton_lines") or 120)))
     fold_loops = bool(args.get("fold_loops", True))
     drop_dispatchers = bool(args.get("drop_dispatchers", True))
+    start_step = int(args["start_step"]) if args.get("start_step") is not None else None
+    end_step = int(args["end_step"]) if args.get("end_step") is not None else None
 
     header: Dict[str, Any] = {}
     footer: Dict[str, Any] = {}
-    events: List[Dict[str, Any]] = []
+    raw_insns = 0
     pc_counts: collections.Counter = collections.Counter()
     pc_kinds: Dict[int, str] = {}
 
+    # Pass 1: O(unique_pcs) streaming scan for header/footer and PC histogram (safe on 10GB+ traces)
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
             line = line.strip()
             if not line:
+                continue
+            if '"type":"entry_mem"' in line or '"type":"mem_sample"' in line:
                 continue
             try:
                 row = json.loads(line)
@@ -1934,18 +1979,21 @@ def tool_re_deobf_asm_trace(args: Dict[str, Any]) -> Dict[str, Any]:
                 header = row
             elif typ == "footer":
                 footer = row
-            elif typ in ("insn", "ext_call"):
-                events.append(row)
-                if typ == "insn":
-                    pc_s = str(row.get("pc") or "0")
-                    pc = int(pc_s, 0) if pc_s else 0
-                    pc_counts[pc] += 1
-                    if pc not in pc_kinds:
-                        op_s = str(row.get("op") or "0")
-                        op = int(op_s, 16) if op_s else 0
-                        pc_kinds[pc] = _arm64_classify_skeleton(op)
+            elif typ == "insn":
+                step_i = int(row.get("i") or 0)
+                if start_step is not None and step_i < start_step:
+                    continue
+                if end_step is not None and step_i > end_step:
+                    continue
+                raw_insns += 1
+                pc_s = str(row.get("pc") or "0")
+                pc = int(pc_s, 0) if pc_s else 0
+                pc_counts[pc] += 1
+                if pc not in pc_kinds:
+                    op_s = str(row.get("op") or "0")
+                    op = int(op_s, 16) if op_s else 0
+                    pc_kinds[pc] = _arm64_classify_skeleton(op)
 
-    raw_insns = sum(1 for e in events if e.get("type") == "insn")
     arch = str(header.get("arch") or "arm64")
 
     # 1. Identify OLLVM flattening dispatcher PCs: hot PCs (>=5 hits) of dispatch kind
@@ -1955,39 +2003,64 @@ def tool_re_deobf_asm_trace(args: Dict[str, Any]) -> Dict[str, Any]:
             if cnt >= 5 and pc_kinds.get(pc) == "dispatch":
                 dispatcher_pcs.add(pc)
 
-    # 2. Filter to high-SNR events (keeping ext_call, crypto, const, mem, and non-dispatcher alu)
+    # 2. Pass 2: stream high-SNR events into a strictly bounded RLE window (prevents OOM on multi-GB traces)
+    kept_cap = max(16384, max_lines * 256)
     kept: List[Dict[str, Any]] = []
+    kept_total = 0
     dropped_dispatcher_events = 0
     mem_table_reads: collections.Counter = collections.Counter()
     ext_calls: List[Dict[str, Any]] = []
 
-    for ev in events:
-        if ev.get("type") == "ext_call":
-            kept.append(ev)
-            ext_calls.append(
-                {
-                    "i": ev.get("i"),
-                    "loc": f"{ev.get('so','')}+{ev.get('off','')}" if ev.get("so") else ev.get("target"),
-                    "arg0": ev.get("x0") or ev.get("r0"),
-                    "ret": ev.get("ret"),
-                }
-            )
-            continue
-        pc = int(str(ev.get("pc") or "0"), 0)
-        if pc in dispatcher_pcs:
-            dropped_dispatcher_events += 1
-            continue
-        kind = pc_kinds.get(pc, "other")
-        mem = ev.get("mem")
-        has_mem = isinstance(mem, dict)
-        if has_mem and mem.get("op") == "R":
-            maddr = int(str(mem.get("addr") or "0"), 0)
-            if maddr >= 0x10000:
-                pg = maddr & ~0xFFF
-                mem_table_reads[(hex(pg), str(mem.get("so") or ""))] += 1
-        if kind in ("crypto", "const") or has_mem:
-            ev["_kind"] = "mem" if has_mem else kind
-            kept.append(ev)
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            if '"type":"header"' in line or '"type":"footer"' in line or '"type":"entry_mem"' in line or '"type":"mem_sample"' in line:
+                continue
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            typ = ev.get("type")
+            if typ not in ("insn", "ext_call"):
+                continue
+            step_i = int(ev.get("i") or 0)
+            if start_step is not None and step_i < start_step:
+                continue
+            if end_step is not None and step_i > end_step:
+                break
+            if typ == "ext_call":
+                kept_total += 1
+                if len(kept) < kept_cap:
+                    kept.append(ev)
+                if len(ext_calls) < 30:
+                    ext_calls.append(
+                        {
+                            "i": ev.get("i"),
+                            "loc": f"{ev.get('so','')}+{ev.get('off','')}" if ev.get("so") else ev.get("target"),
+                            "arg0": ev.get("x0") or ev.get("r0"),
+                            "ret": ev.get("ret"),
+                        }
+                    )
+                continue
+            pc = int(str(ev.get("pc") or "0"), 0)
+            if pc in dispatcher_pcs:
+                dropped_dispatcher_events += 1
+                continue
+            kind = pc_kinds.get(pc, "other")
+            mem = ev.get("mem")
+            has_mem = isinstance(mem, dict)
+            if has_mem and mem.get("op") == "R":
+                maddr = int(str(mem.get("addr") or "0"), 0)
+                if maddr >= 0x10000:
+                    pg = maddr & ~0xFFF
+                    mem_table_reads[(hex(pg), str(mem.get("so") or ""))] += 1
+            if kind in ("crypto", "const") or has_mem:
+                kept_total += 1
+                if len(kept) < kept_cap:
+                    ev["_kind"] = "mem" if has_mem else kind
+                    kept.append(ev)
 
     # 3. Run-Length Encoding (RLE) loop folding over PC sequences (period 1..48)
     folded_loops: List[Dict[str, Any]] = []
@@ -2060,7 +2133,8 @@ def tool_re_deobf_asm_trace(args: Dict[str, Any]) -> Dict[str, Any]:
         "so_name": header.get("so_name"),
         "entry_offset": header.get("offset"),
         "raw_instructions": raw_insns,
-        "kept_high_snr_events": len(kept),
+        "kept_high_snr_events": kept_total,
+        "rle_window_truncated": kept_total > len(kept),
         "dispatcher_pcs_count": len(dispatcher_pcs),
         "dispatcher_events_dropped": dropped_dispatcher_events,
         "folded_loops_count": len(folded_loops),
@@ -2078,22 +2152,54 @@ def tool_re_deobf_asm_trace(args: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def tool_re_taint_trace(args: Dict[str, Any]) -> Dict[str, Any]:
+    """Host MCP wrapper around scripts/taint_asm_trace.py (forward & backward ARM64 taint analysis)."""
+    raw_file = str(args.get("file") or "").strip()
+    target = str(args.get("target") or "").strip()
+    if not raw_file or not target:
+        return {"ok": False, "error": "'file' (local pulled asm_trace_*.jsonl) and 'target' (e.g. 'x0' or 'mem:0x...:16') are required."}
+    path = Path(os.path.expanduser(raw_file)).resolve()
+    if not path.is_file():
+        return {"ok": False, "error": f"Trace file not found: {path}"}
+
+    import sys
+
+    scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import taint_asm_trace  # type: ignore
+
+    return taint_asm_trace.taint_asm_trace_file(
+        path,
+        target=target,
+        direction=str(args.get("direction") or "backward"),
+        start_step=int(args["start_step"]) if args.get("start_step") is not None else None,
+        start_offset=str(args["start_offset"]) if args.get("start_offset") else None,
+        end_step=int(args["end_step"]) if args.get("end_step") is not None else None,
+        propagate_addr_taint=bool(args.get("propagate_addr_taint", True)),
+        max_events=int(args.get("max_events") or 200),
+    )
+
+
 STATIC_HOST_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "emulator_pull_artifacts",
         "description": (
-            "Pull installed APK(s), active TraceAOSP session dumps (unpacked DEX, dumped .so, asm_trace_*.jsonl, .pcap), "
-            "or any device file/directory onto the host filesystem so static analysis tools (`rea`, `static_dex_*`, "
-            "`static_so_inspect`) can inspect them."
+            "[MANDATORY BEFORE ANY LOG / TRACE / PACKET ANALYSIS] Pull ALL active TraceAOSP session logs & captures "
+            "(session_logs=true: native/, java/, net/ .pcap+packets.jsonl+tls_flows*.jsonl, dumps/ asm_trace_*.jsonl+.bin+.dex, "
+            "modules.jsonl, jni_map.jsonl), installed APK(s), or any multi-GB trace file onto the local host in O(1) RAM. "
+            "NEVER read or analyze trace logs or packet captures on the Android device — ALWAYS pull them to host first!"
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
+                "session_logs": {"type": "boolean", "description": "RECOMMENDED: Pull the ENTIRE active TraceAOSP session (native/, java/, net/ pcaps+tls+packets, dumps/ asm_trace+so+dex, modules.jsonl, jni_map.jsonl) onto dest_dir/session/ for local host analysis (default false)"},
                 "package": {"type": "string", "description": "Optional Android package name (e.g. 'com.example.app') to pull its APK(s)"},
                 "extract_libs": {"type": "boolean", "description": "When pulling package APK(s), also extract lib/*/*.so to dest_dir/lib/ (default false)"},
-                "session_dumps": {"type": "boolean", "description": "Pull active TraceAOSP session dumps/ (unpacked DEX, .so, asm_trace) and net/ pcaps (default false)"},
+                "session_dumps": {"type": "boolean", "description": "Pull active TraceAOSP session dumps/ (unpacked DEX, .so, asm_trace) and net/ pcaps (default false; prefer session_logs=true to also include native/java/modules/jni_map)"},
                 "session_dir": {"type": "string", "description": "Optional explicit on-device session_dir (defaults to active session)"},
-                "remote_path": {"type": "string", "description": "Optional arbitrary on-device file or directory path to pull"},
+                "remote_path": {"type": "string", "description": "Optional arbitrary on-device file or directory path to pull (supports multi-GB O(1)-RAM chunked transfer)"},
+                "delete_after_pull": {"type": "boolean", "description": "Optional: delete remote_path under /data/local/trace_aosp/sessions/ after successful pull to reclaim Android storage (default false)"},
                 "start_line": {"type": "integer", "description": "Optional 1-based inclusive start line for fast incremental pull of remote_path (uses adb exec-out without pulling the full file)"},
                 "end_line": {"type": "integer", "description": "Optional 1-based inclusive end line for incremental pull of remote_path"},
                 "tail_lines": {"type": "integer", "description": "Optional last N lines to pull incrementally from remote_path (e.g. last 2000 lines of net/tls_flows.jsonl)"},
@@ -2216,6 +2322,29 @@ STATIC_HOST_TOOLS: List[Dict[str, Any]] = [
                 "drop_dispatchers": {"type": "boolean", "description": "Strip hot OLLVM flattening dispatcher PCs (default true)"},
             },
             "required": ["file"],
+        },
+    },
+    {
+        "name": "re_taint_trace",
+        "description": (
+            "Offline ARM64 Forward & Backward Taint Analysis Engine over a pulled asm_trace_*.jsonl file "
+            "(system-level region-tagged byte-accurate memory & S-box lookup index taint). Tracks GPRs (x0..x30/w0..w30/sp/nzcv), "
+            "SIMD (q0..q31), memory byte ranges (mem:0xADDR[:LEN] via asm_trace_mem=true), memcpy/memmove/memset/JNI ext_calls, "
+            "and SVC syscalls to isolate the exact instruction slice computing any output register or ciphertext buffer."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "Local filesystem path to pulled asm_trace_*.jsonl"},
+                "target": {"type": "string", "description": "Taint seed(s), comma-separated: e.g. 'x0', 'x0,x1', 'q0', or 'mem:0x7904800100:16'"},
+                "direction": {"type": "string", "description": "'backward' (default: trace sink back to input origins) | 'forward' (trace input forward to outputs/branches)"},
+                "start_step": {"type": "integer", "description": "Optional instruction step index i to start taint from (defaults to last step for backward, 0 for forward)"},
+                "start_offset": {"type": "string", "description": "Optional hex RVA offset (e.g. '0x7d7158') to anchor taint start"},
+                "end_step": {"type": "integer", "description": "Optional step index boundary to stop propagation"},
+                "propagate_addr_taint": {"type": "boolean", "description": "Propagate taint across S-box/lookup-table index registers in LDR/LDRB (default true)"},
+                "max_events": {"type": "integer", "description": "Max taint slice events to return (default 200, max 1000)"},
+            },
+            "required": ["file", "target"],
         },
     },
 ]

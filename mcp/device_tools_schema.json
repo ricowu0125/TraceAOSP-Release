@@ -1,5 +1,5 @@
 {
-  "instructions": "TraceAOSP is a zero-Frida, zero-root, zero-ptrace Runtime Oracle & black-box stage slicer for Android (paired with static tools like ida-mcp, rea, JADX, and static_so_inspect).\nAlgorithm RE 4-Level Escalation Discipline:\n  L1 Static First: For local APKs/.so without packing/anti-fraud, analyze statically first (ida-mcp/rea or static_dex_*/static_so_inspect crypto_constants+xref_rva) before booting.\n  L2 Runtime Ground Truth: Capture real traffic passively (trace_set_config profile='light' + net_pcap_start; escalate QUIC/bundled-TLS only when diagnostics flag blind spots), collect list_jni_natives()/dump_so(), and use slice_algo_trace(target_hex/target_ascii/target_base64) for data-driven cross-thread backtracking.\n  L3 Function-Level Bisection (Primary Workhorse): Use trace_add_hook(mode='call') + synchronous follow_ptrs + dump_mem_bytes_per_arg (up to 65536B) to capture paired (pre_input, post_output, ret_mem, ptr_dumps[]) across sub-functions with zero SIGSTOP or asm_trace slowdown.\n  L4 Instruction-Level asm_trace (Last Resort): ONLY on narrowed core crypto/OLLVM sub-functions (never top-level wrappers); pass asm_trace_mem=true for S-box/table-lookup routines. On traces >500 insns, call get_asm_trace(format='summary') or re_deobf_asm_trace/analyze_asm_trace.py first to locate hotspots, then read narrow raw get_asm_trace(format='text'|'json') windows.\nAnti-False-Negative & Verification Rules:\n  - Never conclude 'not called / null ptr' from 0 records; inspect auto-attached diagnostic, trace_list_hooks(), list_processes(), use_gate, truncated_at, and asm_trace_throttled.\n  - Use host macro helpers re_diff_samples (dual-sample diff/entropy/decoding), re_inspect_cpp_buffer (libc++ std::string/vector/descriptor + follow_ptrs generator), and re_deobf_asm_trace (OLLVM loop/dispatcher compression) to eliminate manual arithmetic/diff errors.\n  - Validate final recovered algorithm scripts byte-for-byte against >=2 live Ground-Truth samples before declaring success.\nSession logs live under /data/local/trace_aosp/sessions/<sid>/ (modules.jsonl, jni_map.jsonl, java/, native/, net/tls_flows*.jsonl, net/packets.jsonl, dumps/).\nOne-Click New Device ('一键新机'): device_new_identity(preset, region, clean_packages, save_as, reboot=true), device_profile_list_presets, device_profile_get, device_profile_manage, device_profile_reset.\n",
+  "instructions": "TraceAOSP is a zero-Frida, zero-root, zero-ptrace Android Runtime Recorder & Oracle (paired with host static/offline tools: ida-mcp, rea, JADX, static_so_inspect, analyze_asm_trace.py, taint_asm_trace.py).\nMANDATORY HOST-SIDE ANALYSIS RULE (STRICT — ZERO EXCEPTIONS):\n  - NEVER read, grep, parse, or analyze trace logs (asm_trace_*.jsonl, native/, java/, modules.jsonl, jni_map.jsonl) or network/packet captures (net/tls_flows*.jsonl, net/packets.jsonl, *.pcap) directly on the Android device (neither via on-device get_asm_trace/get_records/get_java_trace/get_tls_flows/net_get_packets/net_get_http_flows/search_all/slice_algo_trace/get_call_tree nor via adb shell).\n  - On-device tools exist strictly for recording, app/UI control, and lightweight inventory (get_summary, list_dumps, net_pcap_status). Real commercial app traces can reach 10+ GB; analyzing them on the phone is prohibited.\n  - ALWAYS pull session logs, instruction traces, and packet captures onto the local host FIRST via emulator_pull_artifacts(session_logs=true) or emulator_pull_artifacts(remote_path=...), then run ALL analysis locally on the host (re_taint_trace, re_deobf_asm_trace, scripts/analyze_asm_trace.py, scripts/taint_asm_trace.py, local Python/ripgrep/tshark/Wireshark).\nAlgorithm RE 4-Level Escalation Discipline:\n  L1 Static First: For local APKs/.so without packing/anti-fraud, analyze statically on the host first (ida-mcp/rea or static_dex_*/static_so_inspect crypto_constants+xref_rva) before booting.\n  L2 Runtime Capture -> Pull to Host: Capture real traffic passively on device (trace_set_config profile='light' + net_pcap_start; escalate QUIC/bundled-TLS only when diagnostics flag blind spots), collect list_jni_natives()/dump_so(), STOP capture, PULL everything to host via emulator_pull_artifacts(session_logs=true), and perform HTTP/TLS/packet/cross-thread backtracking strictly on the host.\n  L3 Function-Level Bisection -> Pull to Host: Use trace_add_hook(mode='call') + synchronous follow_ptrs + dump_mem_bytes_per_arg (up to 65536B) to record paired (pre_input, post_output, ret_mem, ptr_dumps[]) on device, then pull via emulator_pull_artifacts(session_logs=true) and inspect locally on the host.\n  L4 Instruction-Level asm_trace -> Pull to Host (Last Resort): ONLY on narrowed core crypto/OLLVM/VM sub-functions (never top-level wrappers); defaults to 20000 insns / 2000ms, or set max_instructions=0, max_duration_ms=0, max_bytes_mb=0 for UNLIMITED multi-GB streaming (no 200K/5M/30s/256MB ceiling; stops safely only on ENOSPC). Supports stop_offset, log_range, asm_trace_mem=true (region-tagged stack/module/heap Load/Store EA+val), SIMD q0..q31 diffs, SVC syscalls, ELF/JNI ext_call symbols, filter_tid/lock_first_tid/reg_filter, mem_samples, and ring_buffer_size. After recording finishes, ALWAYS pull asm_trace_*.jsonl to the host via emulator_pull_artifacts(session_logs=true|remote_path=...) and run O(1)-RAM host analyzers (scripts/analyze_asm_trace.py, re_taint_trace, re_deobf_asm_trace, scripts/taint_asm_trace.py) locally — NEVER analyze asm_trace files on the device.\nAnti-False-Negative & Verification Rules:\n  - Never conclude 'not called / null ptr' from 0 records; inspect trace_list_hooks() (hits_by_pid/armed_now), list_processes(), get_summary(), use_gate, truncated_at, and asm_trace_throttled.\n  - Use host macro helpers re_diff_samples (dual-sample diff/entropy/decoding), re_inspect_cpp_buffer (libc++ std::string/vector/descriptor + follow_ptrs generator), re_deobf_asm_trace (OLLVM loop/dispatcher compression), and re_taint_trace (forward/backward ARM64 register+memory+S-box taint slicing) on pulled host files.\n  - Validate final recovered algorithm scripts byte-for-byte against >=2 live Ground-Truth samples before declaring success.\nSession logs live on device under /data/local/trace_aosp/sessions/<sid>/ (modules.jsonl, jni_map.jsonl, java/, native/, net/tls_flows*.jsonl, net/packets.jsonl, net/*.pcap, dumps/) — pull them to host with emulator_pull_artifacts(session_logs=true).\nOne-Click New Device ('一键新机'): device_new_identity(preset, region, clean_packages, save_as, reboot=true), device_profile_list_presets, device_profile_get, device_profile_manage, device_profile_reset.\n",
   "source_version": "1.3.0",
   "tools": [
     {
@@ -98,7 +98,7 @@
       "name": "app_stop"
     },
     {
-      "description": "Read live runtime heap/stack/decrypted .so memory (1..65536B, ARM64 TBI untagged) using address or so_name+offset, with optional ARM64/ARM32/Thumb-2 disassembly. For static disk .so disassembly, prefer ida-mcp/rea or static_so_inspect.",
+      "description": "Read, search, or dump live runtime heap/stack/WASM/decrypted .so memory (ARM64 TBI untagged) using address or so_name+offset. Inline reads support 1..65536B (+ optional ARM64/ARM32/Thumb-2 disassembly); pattern_hex/pattern_ascii searches up to 16MB returning compact match addresses; save_to_file dumps up to 16MB raw binary to session dumps/. For static disk .so disassembly, prefer ida-mcp/rea or static_so_inspect.",
       "inputSchema": {
         "properties": {
           "address": {
@@ -114,16 +114,36 @@
             "type": "boolean"
           },
           "length": {
-            "description": "Number of bytes to read (1..65536, default 128)",
+            "description": "Number of bytes to read/search/dump (default 128; inline max 65536, search/save_to_file max 16777216)",
+            "type": "integer"
+          },
+          "max_matches": {
+            "description": "Max pattern search matches to return (default 32, max 64)",
             "type": "integer"
           },
           "offset": {
             "description": "Optional hex offset added to so_name base (e.g. '0x1234' or odd '0x1235' for Thumb)",
             "type": "string"
           },
+          "out_path": {
+            "description": "Optional destination file path on device (implies save_to_file=true)",
+            "type": "string"
+          },
+          "pattern_ascii": {
+            "description": "Optional ASCII string needle to search across [address, address+length) up to 16MB",
+            "type": "string"
+          },
+          "pattern_hex": {
+            "description": "Optional hex byte needle to search across [address, address+length) up to 16MB (returns match addresses + 32B previews instead of full hex dump)",
+            "type": "string"
+          },
           "pid": {
             "description": "Target process PID",
             "type": "integer"
+          },
+          "save_to_file": {
+            "description": "If true, dump raw bytes (up to 16MB) to <session>/dumps/mem_<pid>_<addr>_<len>.bin instead of returning inline hex",
+            "type": "boolean"
           },
           "so_name": {
             "description": "Optional .so basename/substring to resolve base address",
@@ -272,11 +292,11 @@
             "type": "integer"
           },
           "asm_trace_mem": {
-            "description": "For mode='asm_trace' (ARM64): opt-in recording of Load/Store effective addresses, values (GPR + NEON Q/D/S), and static .rodata/.data table RVAs (default false; enable for S-box/table-lookup/whitebox crypto)",
+            "description": "For mode='asm_trace' (ARM64): opt-in recording of Load/Store effective addresses, values (GPR + NEON Q/D/S), and static .rodata/.data table RVAs (default false; enable for S-box/table-lookup/WASM/taint analysis)",
             "type": "boolean"
           },
           "backtrace": {
-            "description": "Capture native backtrace as so+offset frames (default true)",
+            "description": "Capture native backtrace as so+offset frames (default true for mode='call', default false for 'entry_only'/'asm_trace' to avoid mid-function FP hazards)",
             "type": "boolean"
           },
           "count_only": {
@@ -284,36 +304,56 @@
             "type": "boolean"
           },
           "dump_mem_bytes": {
-            "description": "Default bytes to pre/post hexdump synchronously for valid pointer args & ret_mem (0..65536, default 64)",
+            "description": "Default bytes to pre/post hexdump synchronously for valid pointer args & ret_mem (0..65536; default 64 for call/entry_only, 0 for asm_trace unless explicitly set; emits entry_mem in asm_trace)",
             "type": "integer"
           },
           "dump_mem_bytes_per_arg": {
-            "description": "Optional per-arg dump sizes (0..65536) overriding dump_mem_bytes, e.g. [64, 65536] (0 skips that arg; also accepts object map like {'1': 65536})",
+            "description": "Optional per-arg dump sizes (0..65536) overriding dump_mem_bytes, e.g. [64, 65536] (0 skips that arg; also accepts object map like {'1': 65536}; works in call/entry_only/asm_trace)",
             "type": "array"
           },
+          "filter_tid": {
+            "description": "Optional thread ID filter (>0 = only trace hits on this exact tid; non-matching threads bypass cleanly without consuming max_hits)",
+            "type": "integer"
+          },
           "follow_calls": {
-            "description": "For mode='asm_trace': 'same_so' (default: trace inside target .so, run external libc/libart natively) | 'none' | 'all'",
+            "description": "For mode='asm_trace': 'same_so' (default: trace inside target .so, run external libc/libart natively with symbol+JNI+arg previews) | 'none' | 'all'",
             "type": "string"
           },
           "follow_ptrs": {
-            "description": "Up to 8 synchronous pointer-following dumps inside the hook callback (emitted in ptr_dumps[]): [{arg: 0..9|'ret', offset: 16, bytes: 1024, len_offset?: 12, len_size?: 4, target_offset?: 0, ptr_size?: 8, when?: 'enter'|'leave'|'both'}]. Reads *(arg+offset) synchronously before/after the call with zero SIGSTOP or asm_trace slowdown.",
+            "description": "Up to 8 synchronous pointer-following dumps inside the hook callback (emitted in ptr_dumps[] / asm_trace entry_mem): [{arg: 0..9|'ret', offset: 16, bytes: 1024, len_offset?: 12, len_size?: 4, target_offset?: 0, ptr_size?: 8, when?: 'enter'|'leave'|'both'}].",
             "type": "array"
           },
           "hooks": {
-            "description": "Batch mode: array of hook objects ({so_name, offset/offsets/symbol/symbols/address, pid, mode, arg_count, dump_mem_bytes, dump_mem_bytes_per_arg, follow_ptrs, arg_ptr_mask, backtrace, max_hits, sample_rate, count_only, max_instructions, max_duration_ms, follow_calls, asm_trace_mem}) across multiple .so files in one atomic update",
+            "description": "Batch mode: array of hook objects ({so_name, offset/offsets/symbol/symbols/address, pid, mode, arg_count, dump_mem_bytes, dump_mem_bytes_per_arg, follow_ptrs, arg_ptr_mask, backtrace, max_hits, sample_rate, count_only, filter_tid, lock_first_tid, reg_filter, max_instructions, max_duration_ms, max_bytes_mb, follow_calls, asm_trace_mem, mem_samples, ring_buffer_size, stop_offset, log_range}) across multiple .so files in one atomic update",
             "type": "array"
           },
+          "lock_first_tid": {
+            "description": "If true, atomically lock this hook onto the first matching tid across hits (prevents multi-thread/multi-instance interleaving)",
+            "type": "boolean"
+          },
+          "log_range": {
+            "description": "For mode='asm_trace' (ARM64): optional {start_offset: '0x...', end_offset: '0x...'} RVA window; steps faithfully everywhere while serializing JSONL ONLY inside [start_offset, end_offset) for high speed & minimal disk I/O",
+            "type": "object"
+          },
+          "max_bytes_mb": {
+            "description": "For mode='asm_trace': optional per-file size cap in MB (default 0 = UNLIMITED, only stops safely if storage returns ENOSPC; e.g. 16384 for 16GB)",
+            "type": "integer"
+          },
           "max_duration_ms": {
-            "description": "For mode='asm_trace': wall-clock safety budget in ms per call before gracefully resuming native execution with stop_reason='time_budget' (default 2000, range 100..10000; prevents QEMU/ANR hangs)",
+            "description": "For mode='asm_trace': wall-clock budget in ms (default 2000 when omitted; set 0 for UNLIMITED — also disables duty-cycle throttle for full multi-GB traces; finite range 100..3600000)",
             "type": "integer"
           },
           "max_hits": {
-            "description": "Optional hit cap (0 = unlimited for call/entry_only; defaults to 1 for asm_trace)",
+            "description": "Optional per-PID hit cap (0 = unlimited for call/entry_only; defaults to 1 for asm_trace)",
             "type": "integer"
           },
           "max_instructions": {
-            "description": "For mode='asm_trace': max ARM64/ARM32 instructions to record per call (default 20000, recommended <=50000 on emulators, cap 200000; protected by max_duration_ms)",
+            "description": "For mode='asm_trace': max instructions per call (default 20000 when omitted; set 0 for UNLIMITED or any positive 64-bit count with no artificial upper cap)",
             "type": "integer"
+          },
+          "mem_samples": {
+            "description": "For mode='asm_trace' (ARM64): up to 4 periodic/at_offset memory snapshot rules [{reg: 'x24', offset?: 0, len?: 64, every?: 256, at_offset?: '0x7d7158'}] (max len=512)",
+            "type": "array"
           },
           "mode": {
             "description": "Hook mode: 'call' (enter+leave, default), 'entry_only' (zero-stack-leak tail-jump; safe inside loops/mid-function), or 'asm_trace' (ARM64 & ARM32/Thumb-2 per-instruction assembly trace)",
@@ -331,12 +371,24 @@
             "description": "Optional PID used to resolve absolute 'address' via /proc/<pid>/maps",
             "type": "integer"
           },
+          "reg_filter": {
+            "description": "Optional entry register filter (prevents multi-instance interleaving, e.g. WASM instances): {reg: 'x24', min?: '0x7904800000', max?: '0x79049fffff', eq?: '0x...', mask?: '0x...'}",
+            "type": "object"
+          },
+          "ring_buffer_size": {
+            "description": "For mode='asm_trace' (ARM64): 0 = stream all instructions (default); 1..65536 = keep only the LAST N trace records in RAM ring buffer and flush on finish (ideal for tail-of-execution tracing)",
+            "type": "integer"
+          },
           "sample_rate": {
             "description": "Log 1 out of every N hits (default 1 = every hit; e.g. 100 logs hit 1, 100, 200, ... while still counting every hit)",
             "type": "integer"
           },
           "so_name": {
             "description": "Target .so basename or substring, e.g. 'libsign.so' (optional if address+pid or hooks[] given)",
+            "type": "string"
+          },
+          "stop_offset": {
+            "description": "For mode='asm_trace': optional hex RVA in target .so; stops tracing immediately on hit (stop_reason='stop_offset') and hands back to native hardware execution",
             "type": "string"
           },
           "symbol": {
@@ -353,9 +405,13 @@
       "name": "trace_add_hook"
     },
     {
-      "description": "Remove a configured native hook by hook_id (or clear_all=true). Restores original bytes in running processes.",
+      "description": "Remove a configured native hook by hook_id (or clear_all=true). Restores original bytes in running processes and optionally deletes associated asm_trace_*.jsonl dump files (clean_traces=true).",
       "inputSchema": {
         "properties": {
+          "clean_traces": {
+            "description": "If true, also delete matching asm_trace_*.jsonl files in active session dumps/ (all traces when clear_all=true)",
+            "type": "boolean"
+          },
           "clear_all": {
             "description": "If true, remove all configured hooks",
             "type": "boolean"
@@ -370,7 +426,7 @@
       "name": "trace_remove_hook"
     },
     {
-      "description": "List all configured native hooks in /data/local/trace_aosp/config.json enriched with live runtime status from the active session (hits_logged, exhausted, armed_pids, alive_pids, failed_reasons).",
+      "description": "List all configured native hooks in /data/local/trace_aosp/config.json enriched with live per-PID runtime status from the active session (hits_logged, hits_alive, hits_by_pid, exhausted, armed_now, dead_armed_pids, target_addr_by_pid, failed_reasons).",
       "inputSchema": {
         "properties": {},
         "type": "object"
@@ -464,7 +520,7 @@
       "name": "trace_list_java_hooks"
     },
     {
-      "description": "Read and filter captured ART Java method hook enter/leave records from <session>/java/trace_pid_<pid>.jsonl (ordered chronologically by PID file mtime; supports hook_id, tail=true, start_line/end_line, and total_lines).",
+      "description": "[DO NOT ANALYZE LOGS ON DEVICE — PULL TO HOST FIRST!] Always pull <session>/java/ logs to the host via emulator_pull_artifacts(session_logs=true) and analyze locally on the host.",
       "inputSchema": {
         "properties": {
           "call_id": {
@@ -608,7 +664,7 @@
       "name": "net_remove_ca_cert"
     },
     {
-      "description": "Read BoringSSL & bundled-TLS plaintext SSL_read/SSL_write captures across rotated net/tls_flows*.jsonl files (works even with SSL pinning). Supports incremental line-range pagination (start_line/cursor, end_line, tail=true).",
+      "description": "[DO NOT ANALYZE CAPTURES ON DEVICE — PULL TO HOST FIRST!] Always pull <session>/net/tls_flows*.jsonl to the host via emulator_pull_artifacts(session_logs=true) and analyze TLS plaintext flows locally on the host.",
       "inputSchema": {
         "properties": {
           "cursor": {
@@ -694,7 +750,7 @@
       "name": "net_pcap_start"
     },
     {
-      "description": "Stop the active on-device network packet capture, flush .pcap and packets.jsonl, clean up any capture-scoped QUIC block rule, and return capture statistics + actionable diagnostics (QUIC counts, undecrypted_tcp_hosts, truncated_tls_records, warnings).",
+      "description": "Stop the active on-device network packet capture, flush .pcap and packets.jsonl, clean up any capture-scoped QUIC block rule, and return capture statistics + diagnostics. After stopping, ALWAYS pull <session>/net/ to the host via emulator_pull_artifacts(session_logs=true) before analyzing packets or HTTP/TLS flows.",
       "inputSchema": {
         "properties": {},
         "type": "object"
@@ -747,7 +803,7 @@
       "name": "net_diagnose_capture"
     },
     {
-      "description": "Read and filter decoded network packets from <session>/net/packets.jsonl (TCP/UDP/DNS/HTTP/TLS-SNI/QUIC + resolved_host + UID/package).",
+      "description": "[DO NOT ANALYZE PACKETS ON DEVICE — PULL TO HOST FIRST!] Always pull <session>/net/ (.pcap and packets.jsonl) to the host via emulator_pull_artifacts(session_logs=true) and analyze locally with Wireshark/tshark/Python.",
       "inputSchema": {
         "properties": {
           "contains": {
@@ -784,7 +840,7 @@
       "name": "net_get_packets"
     },
     {
-      "description": "Extract structured HTTP/1.x and HTTP/2 (RFC 7541 HPACK + Huffman decoded) requests & responses from system BoringSSL, auto-hooked bundled TLS libraries (net/tls_flows.jsonl), and cleartext packets (net/packets.jsonl), alongside capture blind-spot diagnostics (QUIC/undecrypted TCP:443 warnings). Supports summary_only, fields projection, header_filter, and max_body_bytes to keep responses compact.",
+      "description": "[DO NOT ANALYZE TRAFFIC ON DEVICE — PULL TO HOST FIRST!] Always pull <session>/net/ (tls_flows*.jsonl, packets.jsonl, .pcap) to the host via emulator_pull_artifacts(session_logs=true) and decode/analyze HTTP/TLS traffic locally on the host.",
       "inputSchema": {
         "properties": {
           "case_insensitive": {
@@ -1125,7 +1181,7 @@
       "name": "device_set_proxy"
     },
     {
-      "description": "Summarize the active trace session: record counts and byte sizes across native, modules, jni_map, tls, and dumps.",
+      "description": "Lightweight on-device inventory of the active trace session: record counts and byte sizes across native, modules, jni_map, tls, packets, and dumps. Use this to verify recording progress and discover session_dir before calling emulator_pull_artifacts(session_logs=true) for host-side analysis.",
       "inputSchema": {
         "properties": {
           "session_dir": {
@@ -1138,7 +1194,7 @@
       "name": "get_summary"
     },
     {
-      "description": "Stream and paginate JSONL records from a trace channel (native | modules | jni_map | tls | packets | java) with structured filters (type, hook_id, offset, so_name, tid, call_id, contains) and incremental line-range reads (start_line/cursor, end_line, tail=true). Multi-PID channels are ordered chronologically by file mtime.",
+      "description": "[DO NOT ANALYZE LOGS ON DEVICE — PULL TO HOST FIRST!] Always pull session logs to the host via emulator_pull_artifacts(session_logs=true) and analyze locally. Use this tool ONLY for tiny quick sanity checks verifying hooks fired; never scan or analyze full trace logs on the Android device.",
       "inputSchema": {
         "properties": {
           "call_id": {
@@ -1206,7 +1262,7 @@
       "name": "get_records"
     },
     {
-      "description": "Search across all trace channels (native, modules, jni_map, tls, packets, java) for a substring (e.g. token, signature, URL, hex bytes).",
+      "description": "[DO NOT SEARCH OR ANALYZE LOGS ON DEVICE — PULL TO HOST FIRST!] Always pull session logs to the host via emulator_pull_artifacts(session_logs=true) and search locally on the host (ripgrep/Python).",
       "inputSchema": {
         "properties": {
           "limit": {
@@ -1226,7 +1282,7 @@
       "name": "search_all"
     },
     {
-      "description": "Data-driven cross-thread backward tracker (prefer target_hex / target_ascii / target_base64 to find exact first_seen -> last_seen birth/flow across java, native arg*_pre/post/ret_mem/ptr_dumps[], and tls), or heuristic seq/origin_call_id timeline slice around a sink.",
+      "description": "[DO NOT ANALYZE LOGS ON DEVICE — PULL TO HOST FIRST!] Always pull session logs to the host via emulator_pull_artifacts(session_logs=true) and run data-driven cross-thread slicing locally on the host.",
       "inputSchema": {
         "properties": {
           "limit": {
@@ -1271,7 +1327,7 @@
       "name": "slice_algo_trace"
     },
     {
-      "description": "Reconstruct unified Java + Native call hierarchy (call_id -> parent_call_id) across ART Java hooks and inline .so hooks with durations, args, return values, exceptions, and pre/post memory diffs.",
+      "description": "[DO NOT ANALYZE LOGS ON DEVICE — PULL TO HOST FIRST!] Always pull session logs to the host via emulator_pull_artifacts(session_logs=true) and reconstruct Java+Native call trees locally on the host.",
       "inputSchema": {
         "properties": {
           "filter": {
@@ -1300,7 +1356,7 @@
       "name": "get_call_tree"
     },
     {
-      "description": "List dumped in-memory .dex, .so, screenshot .png, and network capture .pcap files saved in the active session.",
+      "description": "Lightweight on-device inventory of dumped .dex, .so, asm_trace_*.jsonl, screenshot .png, and .pcap files (paths and byte sizes) in the active session. Use this to locate files before pulling them to the host via emulator_pull_artifacts(session_logs=true|remote_path=...).",
       "inputSchema": {
         "properties": {},
         "type": "object"
@@ -1308,31 +1364,35 @@
       "name": "list_dumps"
     },
     {
-      "description": "Read and analyze a captured ARM64 or 32-bit ARM/Thumb-2 instruction-level assembly execution trace produced by trace_add_hook(mode='asm_trace'). ALWAYS call format='summary' first on traces >500 insns to get compact ext_calls, hot_pcs, crypto_windows, basic_block_loops, and mem_table_reads before reading narrow text slices.",
+      "description": "[DO NOT ANALYZE ASM TRACES ON DEVICE — PULL TO HOST FIRST!] Never read or analyze asm_trace_*.jsonl on the Android device (commercial app traces can reach 10+ GB). ALWAYS pull traces onto the host first via emulator_pull_artifacts(session_logs=true) or emulator_pull_artifacts(remote_path=...) and analyze locally with scripts/analyze_asm_trace.py, scripts/taint_asm_trace.py, re_taint_trace, or re_deobf_asm_trace. Files larger than 4 MB are automatically blocked on-device with pull_required=true.",
       "inputSchema": {
         "properties": {
           "contains": {
-            "description": "Optional substring filter on disassembled instruction, register diff, mem access, or so+offset",
+            "description": "Optional substring filter on disassembled instruction, register diff, mem access, syscall, ext_call, or so+offset",
             "type": "string"
           },
           "cursor": {
-            "description": "0-based instruction record offset for pagination (default 0)",
+            "description": "0-based instruction/event record offset for pagination (default 0)",
             "type": "integer"
           },
           "file": {
-            "description": "Optional asm_trace_*.jsonl filename or full path (defaults to latest trace in active session dumps/)",
+            "description": "Optional asm_trace_*.jsonl filename or full path (defaults to latest non-empty trace in active session dumps/)",
             "type": "string"
           },
           "format": {
-            "description": "'summary' (recommended first: hotspots, crypto_windows, ext_calls, loops, mem_table_reads) | 'text' (default for compatibility, Unidbg-style lines) | 'json'",
+            "description": "'summary' (recommended first: hotspots, crypto_windows, ext_calls, syscalls, loops, mem regions & Java/JNI/TLS correlation) | 'text' (default, detailed lines) | 'compact' (concise single-line [so] pc!off disasm; regs mem_r/w) | 'json'",
             "type": "string"
           },
+          "include_all_traces": {
+            "description": "If true, list every asm_trace_*.jsonl in available_traces (default false caps to latest 15 to prevent context bloat)",
+            "type": "boolean"
+          },
           "limit": {
-            "description": "Max instructions to return (default 200, max 1000)",
+            "description": "Max records to return for text/compact/json (default 200, max 1000)",
             "type": "integer"
           },
           "so_filter": {
-            "description": "Optional .so basename or offset substring filter (e.g. 'libsign.so' or '0x87148'; also guides auto-selection when file is omitted)",
+            "description": "Optional .so basename or offset substring filter (e.g. 'libsign.so' or '0x87148'; also guides auto-selection & filters available_traces)",
             "type": "string"
           }
         },
