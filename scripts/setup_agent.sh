@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # One-command setup for AI Agent users (Antigravity / agy, Claude Code, Cursor, Codex):
 #   1. Registers the always-online Auto-Wake Stdio MCP Bridge (`mcp/trace_android_bridge.py`)
-#      so the Agent sees all 52 tools (6 host lifecycle + 46 on-device TraceAOSP tools)
+#      so the Agent sees all 66 tools (13 host/static/RE-macro + 53 on-device TraceAOSP tools,
+#      or a focused subset when TRACEAOSP_TOOL_PROFILE=re|automation is explicitly configured)
 #      even BEFORE the emulator is running, and can proactively boot TraceAOSP_ARM64!
-#   2. Installs the `trace-android` Agent Skill (`SKILL.md`) so non-technical users can
-#      just speak plain language ("open the phone, install this APK, capture its login
-#      requests and trace the signing assembly").
+#   2. Installs/syncs the `trace-android` Agent Skill (`SKILL.md`) across Antigravity,
+#      Claude Code, Cursor, and Codex (`~/.agents/skills`).
 #
-# Usage: ./scripts/setup_agent.sh [--avd TraceAOSP_ARM64] [--port 60149] [--install-avd]
+# Usage: ./scripts/setup_agent.sh [--avd TraceAOSP_ARM64] [--port 60149] [--profile full|re|automation] [--install-avd] [--sync-skill]
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,20 +15,51 @@ BRIDGE_PY="$ROOT_DIR/mcp/trace_android_bridge.py"
 SKILL_SRC="$ROOT_DIR/plugins/trace-android/skills/trace-android/SKILL.md"
 AVD_NAME="TraceAOSP_ARM64"
 LOCAL_PORT="60149"
+TOOL_PROFILE="full"
 INSTALL_AVD=0
+SYNC_SKILL_ONLY=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --avd) AVD_NAME="$2"; shift 2 ;;
     --port) LOCAL_PORT="$2"; shift 2 ;;
+    --profile) TOOL_PROFILE="$2"; shift 2 ;;
     --install-avd) INSTALL_AVD=1; shift ;;
+    --sync-skill) SYNC_SKILL_ONLY=1; shift ;;
     -h|--help)
-      echo "Usage: $0 [--avd TraceAOSP_ARM64] [--port 60149] [--install-avd]"
+      echo "Usage: $0 [--avd TraceAOSP_ARM64] [--port 60149] [--profile full|re|automation] [--install-avd] [--sync-skill]"
       exit 0
       ;;
     *) echo "Unknown argument: $1"; exit 1 ;;
   esac
 done
+
+sync_skill_copies() {
+  mkdir -p "$HOME/.gemini/config/skills/trace-android"
+  cp "$SKILL_SRC" "$HOME/.gemini/config/skills/trace-android/SKILL.md"
+  echo "  Synced Skill -> ~/.gemini/config/skills/trace-android/SKILL.md"
+
+  mkdir -p "$HOME/.agents/skills/trace-android"
+  cp "$SKILL_SRC" "$HOME/.agents/skills/trace-android/SKILL.md"
+  echo "  Synced Skill -> ~/.agents/skills/trace-android/SKILL.md"
+
+  if [[ -d "$HOME/.claude" || -f "$HOME/.claude.json" ]]; then
+    mkdir -p "$HOME/.claude/skills/trace-android"
+    cp "$SKILL_SRC" "$HOME/.claude/skills/trace-android/SKILL.md"
+    echo "  Synced Skill -> ~/.claude/skills/trace-android/SKILL.md"
+  fi
+  if [[ -d "$HOME/.cursor" ]]; then
+    mkdir -p "$HOME/.cursor/skills/trace-android"
+    cp "$SKILL_SRC" "$HOME/.cursor/skills/trace-android/SKILL.md"
+    echo "  Synced Skill -> ~/.cursor/skills/trace-android/SKILL.md"
+  fi
+}
+
+if [[ "$SYNC_SKILL_ONLY" == "1" ]]; then
+  echo "Syncing trace-android SKILL.md from repository..."
+  sync_skill_copies
+  exit 0
+fi
 
 PYTHON_BIN="$(command -v python3 || true)"
 if [[ -z "$PYTHON_BIN" ]]; then
@@ -41,9 +72,9 @@ echo "[1/4] Configuring Antigravity (agy) MCP Bridge & Skill (~/.gemini/config/)
 mkdir -p "$HOME/.gemini/config/skills/trace-android"
 cp "$SKILL_SRC" "$HOME/.gemini/config/skills/trace-android/SKILL.md"
 
-"$PYTHON_BIN" - "$HOME/.gemini/config/mcp_config.json" "$PYTHON_BIN" "$BRIDGE_PY" "$AVD_NAME" "$LOCAL_PORT" <<'PY'
+"$PYTHON_BIN" - "$HOME/.gemini/config/mcp_config.json" "$PYTHON_BIN" "$BRIDGE_PY" "$AVD_NAME" "$LOCAL_PORT" "$TOOL_PROFILE" <<'PY'
 import json, os, sys
-cfg_path, py_bin, bridge_py, avd_name, port = sys.argv[1:6]
+cfg_path, py_bin, bridge_py, avd_name, port, profile = sys.argv[1:7]
 cfg = {}
 if os.path.isfile(cfg_path):
     with open(cfg_path, "r", encoding="utf-8") as f:
@@ -56,6 +87,7 @@ srvs["trace_android"] = {
         "TRACEAOSP_AVD": avd_name,
         "TRACEAOSP_PORT": str(port),
         "TRACEAOSP_AUTO_START": "1",
+        "TRACEAOSP_TOOL_PROFILE": profile,
     },
     "timeoutSeconds": 180,
 }
@@ -179,9 +211,9 @@ lines = [l for l in out.decode("utf-8").splitlines() if l.strip()]
 assert len(lines) == 2, f"Expected 2 responses, got {len(lines)}: stderr={err.decode()}"
 init_r = json.loads(lines[0])["result"]
 tools = json.loads(lines[1])["result"]["tools"]
-host_tools = [t["name"] for t in tools if t["name"].startswith("emulator_") or t["name"].startswith("static_")]
+host_tools = [t["name"] for t in tools if t["name"].startswith(("emulator_", "static_", "re_"))]
 print(f"  Bridge OK: server={init_r['serverInfo']} total_tools={len(tools)} host_tools={host_tools}")
-assert len(host_tools) == 10 and len(tools) >= 56
+assert len(host_tools) == 13 and len(tools) >= 66
 PY
 
 echo "[4/4] Checking TraceAOSP AVD image status ..."

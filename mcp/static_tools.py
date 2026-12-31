@@ -9,8 +9,12 @@ Provides 4 zero-GUI static/artifact tools (pure Python 3 stdlib + optional jadx/
   - static_so_inspect       : pure-Python ELF64 & ELF32 parser (summary, symbols/JNI, strings with RVAs) + objdump disasm
 """
 
+import base64
+import collections
+import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -21,6 +25,7 @@ import time
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -669,6 +674,246 @@ def _parse_elf(data: bytes) -> Dict[str, Any]:
     }
 
 
+def _scan_crypto_constants(data: bytes, elf: Dict[str, Any], filt: str, limit: int) -> List[Dict[str, Any]]:
+    """Pure-Python scan of .rodata/.data/.text for standard crypto tables, IVs, and Base64 alphabets."""
+    signatures: List[Tuple[str, str, str, bytes]] = [
+        ("AES", "AES S-box", "bytes", bytes.fromhex("637c777bf26b6fc53001672bfed7ab76")),
+        ("AES", "AES Inv S-box", "bytes", bytes.fromhex("52096ad53036a538bf40a39e81f3d7fb")),
+        ("AES", "AES Rcon", "bytes", bytes.fromhex("01020408102040801b36")),
+        ("SM4", "SM4 S-box", "bytes", bytes.fromhex("d690e9fecce13db716b614c228fb2c05")),
+        ("SM4", "SM4 FK (LE)", "le32", struct.pack("<4I", 0xA3B1BAC6, 0x56AA3350, 0x677D9197, 0xB27022DC)),
+        ("SM4", "SM4 FK (BE)", "be32", struct.pack(">4I", 0xA3B1BAC6, 0x56AA3350, 0x677D9197, 0xB27022DC)),
+        ("SM4", "SM4 CK (LE)", "le32", struct.pack("<4I", 0x00070E15, 0x1C232A31, 0x383F464D, 0x545B6269)),
+        ("SHA-256", "SHA-256 K table (LE)", "le32", struct.pack("<4I", 0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5)),
+        ("SHA-256", "SHA-256 K table (BE)", "be32", struct.pack(">4I", 0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5)),
+        ("SHA-256", "SHA-256 IV (LE)", "le32", struct.pack("<4I", 0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A)),
+        ("SHA-256", "SHA-256 IV (BE)", "be32", struct.pack(">4I", 0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A)),
+        ("MD5/SHA-1", "MD5/SHA-1 IV (LE)", "le32", struct.pack("<4I", 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476)),
+        ("MD5/SHA-1", "MD5/SHA-1 IV (BE)", "be32", struct.pack(">4I", 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476)),
+        ("SM3", "SM3 IV (LE)", "le32", struct.pack("<4I", 0x7380166F, 0x4914B2B9, 0x172442D7, 0xDA8A0600)),
+        ("SM3", "SM3 IV (BE)", "be32", struct.pack(">4I", 0x7380166F, 0x4914B2B9, 0x172442D7, 0xDA8A0600)),
+        ("ChaCha20/Salsa20", "ChaCha20 256-bit constant", "ascii", b"expand 32-byte k"),
+        ("ChaCha20/Salsa20", "ChaCha20 128-bit constant", "ascii", b"expand 16-byte k"),
+        ("TEA/XXTEA", "TEA/XXTEA delta 0x9e3779b9 (LE)", "le32", struct.pack("<I", 0x9E3779B9)),
+        ("TEA/XXTEA", "TEA/XXTEA delta 0x9e3779b9 (BE)", "be32", struct.pack(">I", 0x9E3779B9)),
+        ("CRC32", "IEEE CRC32 table (LE)", "le32", struct.pack("<4I", 0x00000000, 0x77073096, 0xEE0E612C, 0x990951BA)),
+    ]
+
+    scan_secs = [
+        s for s in elf["sections"]
+        if s["name"] in (".rodata", ".data", ".data.rel.ro", ".text") and s["size"] > 0
+    ]
+    if not scan_secs:
+        scan_secs = [{"name": "file", "offset": 0, "size": len(data), "addr": 0}]
+
+    f_low = filt.lower()
+    hits: List[Dict[str, Any]] = []
+    seen = set()
+
+    for s in scan_secs:
+        chunk = data[s["offset"] : s["offset"] + s["size"]]
+        for algo, name, kind, pat in signatures:
+            if f_low and f_low not in algo.lower() and f_low not in name.lower():
+                continue
+            if len(pat) == 4 and s["name"] == ".text" and not f_low:
+                continue
+            pos = 0
+            while len(hits) < limit:
+                idx = chunk.find(pat, pos)
+                if idx < 0:
+                    break
+                foff = s["offset"] + idx
+                va = (s["addr"] + idx) if s["addr"] else elf["file_off_to_va"](foff)
+                key = (name, va if va is not None else foff)
+                if key not in seen:
+                    seen.add(key)
+                    hits.append(
+                        {
+                            "algo": algo,
+                            "name": name,
+                            "encoding": kind,
+                            "section": s["name"],
+                            "rva": hex(va) if va is not None else hex(foff),
+                            "file_offset": hex(foff),
+                        }
+                    )
+                pos = idx + len(pat)
+
+        if s["name"] != ".text" and (not f_low or "base64" in f_low or "b64" in f_low):
+            for m in re.finditer(rb"[A-Za-z0-9+/=_\-!@#$%^&*]{64,}", chunk):
+                run = m.group(0)
+                # Slide window across contiguous printable runs (handles adjacent strings without NUL)
+                off_in_run = 0
+                while off_in_run + 64 <= len(run) and len(hits) < limit:
+                    cand = run[off_in_run : off_in_run + 64]
+                    if (
+                        len(set(cand)) == 64
+                        and any(65 <= b <= 90 for b in cand)
+                        and any(97 <= b <= 122 for b in cand)
+                        and any(48 <= b <= 57 for b in cand)
+                    ):
+                        foff = s["offset"] + m.start() + off_in_run
+                        va = (s["addr"] + m.start() + off_in_run) if s["addr"] else elf["file_off_to_va"](foff)
+                        sval = cand.decode("ascii", errors="ignore")
+                        is_std = sval in (
+                            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+                            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+                        )
+                        label = "Standard Base64 alphabet" if is_std else "Custom Base64 alphabet"
+                        key = (label, va if va is not None else foff)
+                        if key not in seen:
+                            seen.add(key)
+                            hits.append(
+                                {
+                                    "algo": "Base64",
+                                    "name": label,
+                                    "encoding": "ascii",
+                                    "section": s["name"],
+                                    "rva": hex(va) if va is not None else hex(foff),
+                                    "file_offset": hex(foff),
+                                    "preview": sval,
+                                }
+                            )
+                        off_in_run += 64
+                    else:
+                        off_in_run += 1
+        if len(hits) >= limit:
+            break
+    return hits
+
+
+def _scan_arm64_xrefs(data: bytes, elf: Dict[str, Any], target_rva: int, limit: int) -> List[Dict[str, Any]]:
+    """Lightweight ARM64 PC-relative Xref scanner: ADRP+(ADD/LDR/STR), ADR, and LDR literal -> target_rva."""
+    target_page = target_rva & ~0xFFF
+    target_poff = target_rva & 0xFFF
+
+    func_syms = sorted(
+        [(s["value"], s["name"]) for s in elf["symbols"] if s["defined"] and s["value"] > 0],
+        key=lambda x: x[0],
+    )
+
+    def nearest_sym(rva: int) -> Tuple[Optional[str], Optional[int]]:
+        lo, hi = 0, len(func_syms) - 1
+        best = -1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if func_syms[mid][0] <= rva:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best >= 0 and (rva - func_syms[best][0]) < 0x100000:
+            return func_syms[best][1], rva - func_syms[best][0]
+        return None, None
+
+    def sxt(val: int, bits: int) -> int:
+        sign = 1 << (bits - 1)
+        return (val & (sign - 1)) - (val & sign)
+
+    exec_secs = [
+        s for s in elf["sections"]
+        if (s["flags"] & 0x4) != 0 and s["size"] >= 4
+    ]
+    if not exec_secs:
+        exec_secs = [s for s in elf["sections"] if s["name"] == ".text" and s["size"] >= 4]
+
+    hits: List[Dict[str, Any]] = []
+    for s in exec_secs:
+        sec_off = s["offset"]
+        sec_va = s["addr"] if s["addr"] else (elf["file_off_to_va"](sec_off) or 0)
+        n_insns = min(s["size"], len(data) - sec_off) // 4
+        if n_insns <= 0:
+            continue
+        words = struct.unpack_from(f"<{n_insns}I", data, sec_off)
+        for idx, insn in enumerate(words):
+            pc = sec_va + idx * 4
+            if (insn & 0x9F000000) == 0x90000000:
+                imm21 = (((insn >> 5) & 0x7FFFF) << 2) | ((insn >> 29) & 0x3)
+                page = (pc & ~0xFFF) + (sxt(imm21, 21) << 12)
+                if page != target_page:
+                    continue
+                xd = insn & 0x1F
+                if xd == 31:
+                    continue
+                matched_pair = False
+                for step in range(1, min(9, n_insns - idx)):
+                    w2 = words[idx + step]
+                    pc2 = pc + step * 4
+                    if (w2 & 0x7C000000) == 0x14000000 or (w2 & 0xFE000000) == 0xD6000000:
+                        break
+                    if (w2 & 0xFFC00000) == 0x91000000:
+                        rn = (w2 >> 5) & 0x1F
+                        imm12 = (w2 >> 10) & 0xFFF
+                        if rn == xd and imm12 == target_poff:
+                            sym, soff = nearest_sym(pc)
+                            rec: Dict[str, Any] = {
+                                "rva": hex(pc),
+                                "pair_rva": hex(pc2),
+                                "kind": "adrp+add",
+                                "reg": f"x{xd}",
+                                "section": s["name"],
+                            }
+                            if sym:
+                                rec["nearest_symbol"] = sym
+                                rec["symbol_offset"] = hex(soff or 0)
+                            hits.append(rec)
+                            matched_pair = True
+                            break
+                    if (w2 & 0x3B000000) == 0x39000000:
+                        rn = (w2 >> 5) & 0x1F
+                        if rn == xd:
+                            size = (w2 >> 30) & 0x3
+                            is_v = (w2 >> 26) & 0x1
+                            opc = (w2 >> 22) & 0x3
+                            scale = 4 if (is_v and size == 0 and (opc & 2)) else size
+                            imm12 = (w2 >> 10) & 0xFFF
+                            if (imm12 << scale) == target_poff:
+                                sym, soff = nearest_sym(pc)
+                                is_load = (opc & 1) != 0 or (not is_v and opc >= 2)
+                                rec = {
+                                    "rva": hex(pc),
+                                    "pair_rva": hex(pc2),
+                                    "kind": "adrp+ldr" if is_load else "adrp+str",
+                                    "reg": f"x{xd}",
+                                    "section": s["name"],
+                                }
+                                if sym:
+                                    rec["nearest_symbol"] = sym
+                                    rec["symbol_offset"] = hex(soff or 0)
+                                hits.append(rec)
+                                matched_pair = True
+                                break
+                    if (w2 & 0x9F000000) == 0x90000000 and (w2 & 0x1F) == xd:
+                        break
+                if matched_pair and len(hits) >= limit:
+                    return hits
+            elif (insn & 0x9F000000) == 0x10000000:
+                imm21 = (((insn >> 5) & 0x7FFFF) << 2) | ((insn >> 29) & 0x3)
+                ea = pc + sxt(imm21, 21)
+                if ea == target_rva:
+                    sym, soff = nearest_sym(pc)
+                    rec = {"rva": hex(pc), "kind": "adr", "reg": f"x{insn & 0x1F}", "section": s["name"]}
+                    if sym:
+                        rec["nearest_symbol"] = sym
+                        rec["symbol_offset"] = hex(soff or 0)
+                    hits.append(rec)
+                    if len(hits) >= limit:
+                        return hits
+            elif (insn & 0x3B000000) == 0x18000000:
+                imm19 = (insn >> 5) & 0x7FFFF
+                ea = pc + (sxt(imm19, 19) << 2)
+                if ea == target_rva:
+                    sym, soff = nearest_sym(pc)
+                    rec = {"rva": hex(pc), "kind": "ldr_lit", "reg": f"r{insn & 0x1F}", "section": s["name"]}
+                    if sym:
+                        rec["nearest_symbol"] = sym
+                        rec["symbol_offset"] = hex(soff or 0)
+                    hits.append(rec)
+                    if len(hits) >= limit:
+                        return hits
+    return hits
+
+
 def tool_static_so_inspect(args: Dict[str, Any], sdk_root: Optional[Path]) -> Dict[str, Any]:
     raw_path = (args.get("path") or "").strip()
     so_name = (args.get("so_name") or "").strip()
@@ -852,7 +1097,39 @@ def tool_static_so_inspect(args: Dict[str, Any], sdk_root: Optional[Path]) -> Di
         base_meta["disasm"] = out.strip()
         return base_meta
 
-    return {"ok": False, "error": f"Unknown action '{action}'. Use 'summary', 'symbols', 'strings', or 'disasm'."}
+    if action == "crypto_constants":
+        hits = _scan_crypto_constants(data, elf, filt, limit)
+        base_meta["count"] = len(hits)
+        base_meta["constants"] = hits
+        if hits:
+            base_meta["hint"] = (
+                "Use action='xref_rva' with target_rva='<rva>' (on ARM64) or ida-mcp/rea xrefs "
+                "to jump directly to the functions referencing these tables."
+            )
+        return base_meta
+
+    if action == "xref_rva":
+        if elf["arch"] != "arm64":
+            return {
+                "ok": False,
+                "error": f"action='xref_rva' currently supports ARM64 .so files (got arch={elf['arch']}); use ida-mcp/rea for {elf['arch']} xrefs.",
+            }
+        raw_t = args.get("target_rva")
+        if raw_t is None:
+            raw_t = args.get("offset")
+        if raw_t is None:
+            return {"ok": False, "error": "Provide 'target_rva' (or 'offset', e.g. '0x12340') for action='xref_rva'."}
+        target_rva = int(str(raw_t), 0) if isinstance(raw_t, str) else int(raw_t)
+        hits = _scan_arm64_xrefs(data, elf, target_rva, limit)
+        base_meta["target_rva"] = hex(target_rva)
+        base_meta["count"] = len(hits)
+        base_meta["xrefs"] = hits
+        return base_meta
+
+    return {
+        "ok": False,
+        "error": f"Unknown action '{action}'. Use 'summary', 'symbols', 'strings', 'crypto_constants', 'xref_rva', or 'disasm'.",
+    }
 
 
 # ======================== Host Artifact Puller ========================
@@ -1089,6 +1366,718 @@ def tool_emulator_pull_artifacts(
     return out_res
 
 
+# ======================== Phase 5: Host Deterministic RE Macro Tools ========================
+
+_STD_B64_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+_URL_B64_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+
+def _shannon_entropy(data: bytes) -> float:
+    if not data:
+        return 0.0
+    counts = collections.Counter(data)
+    n = float(len(data))
+    return round(-sum((c / n) * math.log2(c / n) for c in counts.values()), 3)
+
+
+def _decode_custom_b64(text: str, alphabet: str) -> Optional[bytes]:
+    if len(alphabet) != 64 or len(set(alphabet)) != 64:
+        return None
+    cleaned = re.sub(r"\s+", "", text)
+    pad_stripped = cleaned.rstrip("=")
+    if not pad_stripped:
+        return None
+    trans = str.maketrans(alphabet, _STD_B64_ALPHA)
+    mapped = pad_stripped.translate(trans)
+    if any(ch not in _STD_B64_ALPHA for ch in mapped):
+        return None
+    rem = len(mapped) % 4
+    if rem == 1:
+        return None
+    if rem:
+        mapped += "=" * (4 - rem)
+    try:
+        return base64.b64decode(mapped, validate=True)
+    except Exception:
+        return None
+
+
+def _try_decode_sample(
+    raw: str, input_encoding: str = "auto", custom_alphabet: str = ""
+) -> Tuple[bytes, str]:
+    s = raw.strip()
+    enc = (input_encoding or "auto").strip().lower()
+    if custom_alphabet:
+        dec = _decode_custom_b64(s, custom_alphabet)
+        if dec is not None:
+            return dec, "custom_base64"
+    if enc == "hex":
+        hx = re.sub(r"[\s:_-]+", "", s[2:] if s.lower().startswith("0x") else s)
+        return bytes.fromhex(hx), "hex"
+    if enc in ("base64", "b64"):
+        dec = _decode_custom_b64(s, _STD_B64_ALPHA)
+        if dec is not None:
+            return dec, "base64"
+    if enc in ("urlsafe_base64", "b64url"):
+        dec = _decode_custom_b64(s, _URL_B64_ALPHA)
+        if dec is not None:
+            return dec, "urlsafe_base64"
+    if enc == "utf8":
+        return s.encode("utf-8"), "utf8"
+
+    # Auto-detect outer encoding cleanly
+    hx_cand = re.sub(r"[\s:_-]+", "", s[2:] if s.lower().startswith("0x") else s)
+    if len(hx_cand) >= 8 and len(hx_cand) % 2 == 0 and re.fullmatch(r"[0-9a-fA-F]+", hx_cand):
+        return bytes.fromhex(hx_cand), "hex"
+    if "%" in s and re.search(r"%[0-9a-fA-F]{2}", s):
+        unq = urllib.parse.unquote(s)
+        if unq != s:
+            b, inner = _try_decode_sample(unq, "auto", custom_alphabet)
+            return b, f"url+{inner}"
+    if len(s) >= 8 and re.fullmatch(r"[A-Za-z0-9+/]+=*", s):
+        dec = _decode_custom_b64(s, _STD_B64_ALPHA)
+        if dec is not None:
+            return dec, "base64"
+    if len(s) >= 8 and re.fullmatch(r"[A-Za-z0-9_\-]+=*", s) and ("-" in s or "_" in s):
+        dec = _decode_custom_b64(s, _URL_B64_ALPHA)
+        if dec is not None:
+            return dec, "urlsafe_base64"
+    return s.encode("utf-8"), "utf8"
+
+
+def _probe_inner_layers(data: bytes) -> List[Dict[str, Any]]:
+    layers: List[Dict[str, Any]] = []
+    cur = data
+    # 1. Compression probe (gzip / zlib / raw deflate)
+    decomp_attempts: List[Tuple[str, Callable[[bytes], bytes]]] = []
+    if len(cur) >= 2 and cur[:2] == b"\x1f\x8b":
+        decomp_attempts.append(("gzip", gzip.decompress))
+    if len(cur) >= 2 and cur[0] == 0x78 and cur[1] in (0x01, 0x5E, 0x9C, 0xDA):
+        decomp_attempts.append(("zlib", zlib.decompress))
+    decomp_attempts.append(("raw_deflate", lambda b: zlib.decompress(b, -15)))
+
+    for name, fn in decomp_attempts:
+        try:
+            out = fn(cur)
+            if out and len(out) <= 4 * 1024 * 1024:
+                layers.append(
+                    {
+                        "layer": name,
+                        "size": len(out),
+                        "entropy": _shannon_entropy(out),
+                        "hex_prefix": out[:64].hex(),
+                        "ascii_preview": "".join(chr(c) if 32 <= c < 127 else "." for c in out[:96]),
+                    }
+                )
+                cur = out
+                break
+        except Exception:
+            pass
+
+    # 2. JSON / printable text probe
+    if cur and cur[:1] in (b"{", b"["):
+        try:
+            txt = cur.decode("utf-8")
+            json.loads(txt)
+            layers.append({"layer": "json", "size": len(cur), "preview": txt[:160]})
+            return layers
+        except Exception:
+            pass
+
+    # 3. Heuristic Protobuf wire-format probe
+    pos = 0
+    pb_fields: List[Dict[str, Any]] = []
+    pb_ok = len(cur) >= 2
+    while pb_ok and pos < len(cur) and len(pb_fields) < 16:
+        tag = 0
+        shift = 0
+        while pos < len(cur) and shift < 35:
+            b = cur[pos]
+            pos += 1
+            tag |= (b & 0x7F) << shift
+            if (b & 0x80) == 0:
+                break
+            shift += 7
+        else:
+            pb_ok = False
+            break
+        fnum = tag >> 3
+        wtype = tag & 7
+        if fnum == 0 or fnum > 2048:
+            pb_ok = False
+            break
+        if wtype == 0:  # varint
+            val = 0
+            shift = 0
+            while pos < len(cur) and shift < 70:
+                b = cur[pos]
+                pos += 1
+                val |= (b & 0x7F) << shift
+                if (b & 0x80) == 0:
+                    break
+                shift += 7
+            else:
+                pb_ok = False
+                break
+            pb_fields.append({"field": fnum, "wire": "varint", "val": val})
+        elif wtype == 1:
+            if pos + 8 > len(cur):
+                pb_ok = False
+                break
+            pb_fields.append({"field": fnum, "wire": "fixed64", "hex": cur[pos : pos + 8].hex()})
+            pos += 8
+        elif wtype == 2:
+            ln = 0
+            shift = 0
+            while pos < len(cur) and shift < 35:
+                b = cur[pos]
+                pos += 1
+                ln |= (b & 0x7F) << shift
+                if (b & 0x80) == 0:
+                    break
+                shift += 7
+            else:
+                pb_ok = False
+                break
+            if pos + ln > len(cur):
+                pb_ok = False
+                break
+            chunk = cur[pos : pos + ln]
+            pos += ln
+            pb_fields.append(
+                {
+                    "field": fnum,
+                    "wire": "bytes",
+                    "len": ln,
+                    "hex_prefix": chunk[:24].hex(),
+                    "ascii": "".join(chr(c) if 32 <= c < 127 else "." for c in chunk[:32]),
+                }
+            )
+        elif wtype == 5:
+            if pos + 4 > len(cur):
+                pb_ok = False
+                break
+            pb_fields.append({"field": fnum, "wire": "fixed32", "hex": cur[pos : pos + 4].hex()})
+            pos += 4
+        else:
+            pb_ok = False
+            break
+    if pb_ok and pos == len(cur) and pb_fields:
+        layers.append({"layer": "protobuf_wire", "fields_count": len(pb_fields), "fields": pb_fields})
+
+    return layers
+
+
+def tool_re_diff_samples(args: Dict[str, Any]) -> Dict[str, Any]:
+    """Deterministic multi-sample differential & outer-structure analyzer (Phase 5 Task 5.1)."""
+    raw_samples = args.get("samples")
+    if not isinstance(raw_samples, list) or len(raw_samples) < 2:
+        return {"ok": False, "error": "Provide 'samples' as an array of 2..10 strings (hex, Base64, custom Base64, or raw tokens)."}
+    if len(raw_samples) > 10:
+        raw_samples = raw_samples[:10]
+    enc = str(args.get("input_encoding") or "auto")
+    custom_alpha = str(args.get("custom_alphabet") or "")
+
+    decoded: List[bytes] = []
+    meta_list: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw_samples):
+        s = str(item)
+        try:
+            b, det_enc = _try_decode_sample(s, enc, custom_alpha)
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to decode sample[{idx}]: {exc}"}
+        decoded.append(b)
+        ent = _shannon_entropy(b)
+        charset = sorted(set(s))
+        meta_list.append(
+            {
+                "index": idx,
+                "raw_len": len(s),
+                "decoded_len": len(b),
+                "detected_encoding": det_enc,
+                "unique_chars": len(charset),
+                "entropy_bits_per_byte": ent,
+                "entropy_hint": (
+                    "high_entropy_encrypted_or_compressed"
+                    if ent >= 7.2
+                    else ("structured_or_encoded" if ent >= 4.5 else "low_entropy_plaintext_or_sparse")
+                ),
+                "hex_prefix": b[:32].hex(),
+                "inner_layers": _probe_inner_layers(b),
+            }
+        )
+
+    lengths = [len(b) for b in decoded]
+    min_len = min(lengths)
+    max_len = max(lengths)
+
+    # Common prefix & suffix
+    cp = 0
+    while cp < min_len and len({b[cp] for b in decoded}) == 1:
+        cp += 1
+    cs = 0
+    while cs < (min_len - cp) and len({b[len(b) - 1 - cs] for b in decoded}) == 1:
+        cs += 1
+
+    # Classify each byte position in [0, min_len)
+    pos_kind: List[str] = []
+    changed_positions: List[int] = []
+    for i in range(min_len):
+        vals = [b[i] for b in decoded]
+        if len(set(vals)) == 1:
+            pos_kind.append("C")  # constant
+        else:
+            changed_positions.append(i)
+            deltas = [vals[k + 1] - vals[k] for k in range(len(vals) - 1)]
+            if len(vals) >= 3 and (all(0 < d <= 16 for d in deltas) or all(-16 <= d < 0 for d in deltas)):
+                pos_kind.append("M")  # monotonic
+            else:
+                pos_kind.append("X")  # variable
+
+    # Collapse contiguous runs into structured regions
+    regions: List[Dict[str, Any]] = []
+    i = 0
+    while i < min_len:
+        k = pos_kind[i]
+        j = i + 1
+        while j < min_len and pos_kind[j] == k:
+            j += 1
+        run_len = j - i
+        if k == "C":
+            label = "constant"
+        elif k == "M":
+            label = "monotonic"
+        else:
+            label = "avalanche" if run_len >= 8 else "local_diff"
+        regions.append(
+            {
+                "start": i,
+                "end": j,
+                "length": run_len,
+                "kind": label,
+                "sample0_hex": decoded[0][i:min(j, i + 24)].hex(),
+                "sample1_hex": decoded[1][i:min(j, i + 24)].hex(),
+            }
+        )
+        i = j
+
+    # Compact ASCII mask (C=constant, M=monotonic, .=changed)
+    mask_str = "".join("C" if c == "C" else ("M" if c == "M" else ".") for c in pos_kind[:256])
+
+    return {
+        "ok": True,
+        "sample_count": len(decoded),
+        "same_length": min_len == max_len,
+        "min_decoded_len": min_len,
+        "max_decoded_len": max_len,
+        "common_prefix_bytes": cp,
+        "common_suffix_bytes": cs,
+        "changed_bytes": len(changed_positions),
+        "changed_ratio": round(len(changed_positions) / float(max(1, min_len)), 4),
+        "stability_mask_first_256B": mask_str,
+        "regions": regions[:40],
+        "samples": meta_list,
+    }
+
+
+def _untag_arm64_ptr(val: int) -> int:
+    if (val & 0xFF00000000000000) != 0 and (val & 0x00FF000000000000) == 0:
+        return val & 0x00FFFFFFFFFFFFFF
+    return val
+
+
+def _is_plausible_user_ptr(val: int, is_64: bool = True) -> bool:
+    if is_64:
+        u = _untag_arm64_ptr(val)
+        # Android ARM64 user VAs typically live in 0x00000010_00000000 .. 0x00000080_00000000
+        # (including mmap/linker/stack/Scudo heap 0xb400007...)
+        return 0x0000000100000000 <= u <= 0x000000FFFFFFFFFF
+    return 0x10000000 <= val <= 0xF0000000
+
+
+def tool_re_inspect_cpp_buffer(args: Dict[str, Any]) -> Dict[str, Any]:
+    """Automatic NDK libc++ std::string / std::vector / {ptr,len} descriptor inspector + follow_ptrs generator."""
+    raw_hex = str(args.get("hex") or "").strip()
+    if not raw_hex:
+        return {"ok": False, "error": "'hex' (captured arg*_pre / arg*_post hex string) is required."}
+    arg_idx = int(args.get("arg_index") or 0)
+    arch = str(args.get("arch") or "arm64").strip().lower()
+    is_64 = arch != "arm32"
+
+    hx = re.sub(r"[\s:_-]+", "", raw_hex[2:] if raw_hex.lower().startswith("0x") else raw_hex)
+    try:
+        buf = bytes.fromhex(hx)
+    except ValueError as exc:
+        return {"ok": False, "error": f"Invalid hex input: {exc}"}
+
+    findings: List[Dict[str, Any]] = []
+    follow_ptrs: List[Dict[str, Any]] = []
+
+    # 1. ARM64 Android NDK libc++ std::string (default ABI v1, 24 bytes: [tag/cap@0, len@8, ptr@16])
+    if is_64 and len(buf) >= 24:
+        b0 = buf[0]
+        if (b0 & 1) == 0:
+            sso_len = b0 >> 1
+            if 1 <= sso_len <= 22 and buf[1 + sso_len] == 0:
+                payload = buf[1 : 1 + sso_len]
+                printable = sum(1 for c in payload if 32 <= c < 127 or c in (9, 10, 13))
+                if printable * 10 >= sso_len * 7:
+                    findings.append(
+                        {
+                            "layout": "libcxx_std_string_sso_v1",
+                            "confidence": "high",
+                            "length": sso_len,
+                            "inline_text": payload.decode("utf-8", errors="replace"),
+                            "inline_hex": payload.hex(),
+                            "note": "Short string stored inline (SSO) inside the 24B std::string object; no follow_ptrs needed.",
+                        }
+                    )
+        else:
+            q0, q1, q2 = struct.unpack_from("<QQQ", buf, 0)
+            cap = q0 & ~1
+            if _is_plausible_user_ptr(q2, True) and 0 < q1 <= 64 * 1024 * 1024 and q1 <= cap <= 64 * 1024 * 1024:
+                want = min(max(int(q1), 64), 65536)
+                fp = {
+                    "arg": arg_idx,
+                    "offset": 16,
+                    "bytes": want,
+                    "len_offset": 8,
+                    "len_size": 8,
+                }
+                findings.append(
+                    {
+                        "layout": "libcxx_std_string_long_v1",
+                        "confidence": "high",
+                        "capacity": cap,
+                        "length": q1,
+                        "data_ptr": hex(q2),
+                        "untagged_ptr": hex(_untag_arm64_ptr(q2)),
+                        "follow_ptr": fp,
+                    }
+                )
+                follow_ptrs.append(fp)
+
+        # 1b. Alternate libc++ ABI v2 ([ptr@0, len@8, cap@16] with MSB cap flag, or SSO byte 23)
+        q0, q1, q2 = struct.unpack_from("<QQQ", buf, 0)
+        if _is_plausible_user_ptr(q0, True) and 0 < q1 <= 64 * 1024 * 1024:
+            cap_v2 = q2 & ((1 << 63) - 1)
+            if (q2 & (1 << 63)) != 0 and q1 <= cap_v2 <= 64 * 1024 * 1024:
+                want = min(max(int(q1), 64), 65536)
+                fp = {"arg": arg_idx, "offset": 0, "bytes": want, "len_offset": 8, "len_size": 8}
+                findings.append(
+                    {
+                        "layout": "libcxx_std_string_long_v2",
+                        "confidence": "high",
+                        "data_ptr": hex(q0),
+                        "length": q1,
+                        "capacity": cap_v2,
+                        "follow_ptr": fp,
+                    }
+                )
+                if fp not in follow_ptrs:
+                    follow_ptrs.append(fp)
+
+        # 2. libc++ std::vector<T> ([begin@0, end@8, cap_end@16])
+        if (
+            _is_plausible_user_ptr(q0, True)
+            and _is_plausible_user_ptr(q1, True)
+            and _is_plausible_user_ptr(q2, True)
+        ):
+            u0, u1, u2 = _untag_arm64_ptr(q0), _untag_arm64_ptr(q1), _untag_arm64_ptr(q2)
+            if u0 < u1 <= u2 and (u2 - u0) <= 64 * 1024 * 1024:
+                byte_len = u1 - u0
+                fp = {"arg": arg_idx, "offset": 0, "bytes": min(max(int(byte_len), 64), 65536)}
+                findings.append(
+                    {
+                        "layout": "libcxx_std_vector",
+                        "confidence": "high",
+                        "begin": hex(q0),
+                        "end": hex(q1),
+                        "cap_end": hex(q2),
+                        "byte_size": byte_len,
+                        "follow_ptr": fp,
+                    }
+                )
+                if fp not in follow_ptrs:
+                    follow_ptrs.append(fp)
+
+    # 3. Generic descriptor scanner (e.g. {vtable@0, cap@8, len@12, data_ptr@16}, {ptr@0, len@8}, etc.)
+    ptr_stride = 8 if is_64 else 4
+    ptr_fmt = "<Q" if is_64 else "<I"
+    scanned_ptrs: List[Tuple[int, int]] = []
+    for off in range(0, min(len(buf), 128) - ptr_stride + 1, ptr_stride):
+        val = struct.unpack_from(ptr_fmt, buf, off)[0]
+        if _is_plausible_user_ptr(val, is_64):
+            scanned_ptrs.append((off, val))
+
+    # Pair each discovered pointer slot with nearest plausible 32-bit/64-bit length field
+    for poff, pval in scanned_ptrs:
+        best_len = None
+        for loff in (poff - 4, poff - 8, poff + ptr_stride, poff + ptr_stride + 4):
+            if loff < 0 or loff + 4 > len(buf) or loff == poff:
+                continue
+            v32 = struct.unpack_from("<I", buf, loff)[0]
+            if 4 <= v32 <= 65536:
+                best_len = (loff, 4, v32)
+                break
+        fp: Dict[str, Any] = {
+            "arg": arg_idx,
+            "offset": poff,
+            "bytes": min(max(best_len[2] if best_len else 1024, 64), 65536),
+        }
+        if best_len is not None:
+            fp["len_offset"] = best_len[0]
+            fp["len_size"] = best_len[1]
+        if not any(f.get("offset") == poff for f in follow_ptrs):
+            follow_ptrs.append(fp)
+            findings.append(
+                {
+                    "layout": "generic_pointer_descriptor",
+                    "confidence": "medium" if best_len else "low",
+                    "ptr_offset": poff,
+                    "ptr": hex(pval),
+                    "untagged_ptr": hex(_untag_arm64_ptr(pval)) if is_64 else hex(pval),
+                    "paired_len_offset": best_len[0] if best_len else None,
+                    "paired_len_value": best_len[2] if best_len else None,
+                    "follow_ptr": fp,
+                }
+            )
+
+    # 4. Plain ASCII/UTF-8 buffer check
+    nul = buf.find(b"\x00")
+    head = buf[:nul] if nul > 0 else buf[:128]
+    if head and sum(1 for c in head if 32 <= c < 127 or c in (9, 10, 13)) * 10 >= len(head) * 8:
+        findings.append(
+            {
+                "layout": "plain_text_buffer",
+                "confidence": "medium",
+                "preview": head[:128].decode("utf-8", errors="replace"),
+            }
+        )
+
+    return {
+        "ok": True,
+        "buffer_bytes": len(buf),
+        "arg_index": arg_idx,
+        "arch": arch,
+        "detected_layouts": findings,
+        "recommended_follow_ptrs": follow_ptrs[:8],
+    }
+
+
+def _arm64_classify_skeleton(op: int) -> str:
+    """Classify an ARM64 32-bit opcode for OLLVM trace denoising: crypto/const/alu/dispatch/mem/other."""
+    # Branches / conditional select / CMP (OLLVM dispatcher signature)
+    if (op & 0xFE000000) == 0xD6000000:  # BR / BLR / RET
+        return "dispatch"
+    if (op & 0xFF000010) == 0x54000000 or (op & 0x7E000000) in (0x34000000, 0x36000000):  # B.cond / CBZ / TBZ
+        return "dispatch"
+    if (op & 0x1FE00000) == 0x1A800000:  # CSEL / CSINC / CSINV / CSNEG
+        return "dispatch"
+    if (op & 0x7F20001F) == 0x6B00001F or (op & 0x7F80001F) == 0x7100001F:  # CMP (SUBS XZR)
+        return "dispatch"
+    # Crypto / bitwise / shift / rotate / mul / AES / SHA / CRC / NEON EOR/TBL
+    if (
+        (op & 0x1F000000) == 0x0A000000
+        or (op & 0x1F800000) == 0x12000000
+        or (op & 0x1F800000) in (0x13000000, 0x13800000)
+        or (op & 0x5FE00000) in (0x1AC00000, 0x5AC00000)
+        or (op & 0x1F000000) == 0x1B000000
+        or (op & 0xFF3E0C00) == 0x4E280800
+        or (op & 0xFF000000) == 0x5E000000
+        or (op & 0xBF20FC00) in (0x2E201C00, 0x0E201C00)
+        or (op & 0xBF209C00) == 0x0E000000
+    ):
+        return "crypto"
+    # Constant loads (MOVZ/MOVK/MOVN, ADR/ADRP, LDR literal)
+    if (op & 0x1F800000) == 0x12800000 or (op & 0x1F000000) == 0x10000000 or (op & 0x3B000000) == 0x18000000:
+        return "const"
+    # Add/Sub
+    if (op & 0x1F000000) in (0x0B000000, 0x11000000):
+        return "alu"
+    # Load/Store
+    if (op & 0x3B000000) in (0x39000000, 0x38000000) or (op & 0x3A000000) == 0x28000000:
+        return "mem"
+    return "other"
+
+
+def tool_re_deobf_asm_trace(args: Dict[str, Any]) -> Dict[str, Any]:
+    """Deterministic OLLVM dispatcher stripper, loop RLE folder & high-SNR data-transform skeletonizer."""
+    raw_file = str(args.get("file") or "").strip()
+    if not raw_file:
+        return {"ok": False, "error": "'file' (local path to pulled asm_trace_*.jsonl) is required."}
+    path = Path(os.path.expanduser(raw_file)).resolve()
+    if not path.is_file():
+        return {"ok": False, "error": f"Trace file not found: {path}"}
+
+    max_lines = max(20, min(400, int(args.get("max_skeleton_lines") or 120)))
+    fold_loops = bool(args.get("fold_loops", True))
+    drop_dispatchers = bool(args.get("drop_dispatchers", True))
+
+    header: Dict[str, Any] = {}
+    footer: Dict[str, Any] = {}
+    events: List[Dict[str, Any]] = []
+    pc_counts: collections.Counter = collections.Counter()
+    pc_kinds: Dict[int, str] = {}
+
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            typ = row.get("type")
+            if typ == "header":
+                header = row
+            elif typ == "footer":
+                footer = row
+            elif typ in ("insn", "ext_call"):
+                events.append(row)
+                if typ == "insn":
+                    pc_s = str(row.get("pc") or "0")
+                    pc = int(pc_s, 0) if pc_s else 0
+                    pc_counts[pc] += 1
+                    if pc not in pc_kinds:
+                        op_s = str(row.get("op") or "0")
+                        op = int(op_s, 16) if op_s else 0
+                        pc_kinds[pc] = _arm64_classify_skeleton(op)
+
+    raw_insns = sum(1 for e in events if e.get("type") == "insn")
+    arch = str(header.get("arch") or "arm64")
+
+    # 1. Identify OLLVM flattening dispatcher PCs: hot PCs (>=5 hits) of dispatch kind
+    dispatcher_pcs = set()
+    if drop_dispatchers and arch == "arm64":
+        for pc, cnt in pc_counts.items():
+            if cnt >= 5 and pc_kinds.get(pc) == "dispatch":
+                dispatcher_pcs.add(pc)
+
+    # 2. Filter to high-SNR events (keeping ext_call, crypto, const, mem, and non-dispatcher alu)
+    kept: List[Dict[str, Any]] = []
+    dropped_dispatcher_events = 0
+    mem_table_reads: collections.Counter = collections.Counter()
+    ext_calls: List[Dict[str, Any]] = []
+
+    for ev in events:
+        if ev.get("type") == "ext_call":
+            kept.append(ev)
+            ext_calls.append(
+                {
+                    "i": ev.get("i"),
+                    "loc": f"{ev.get('so','')}+{ev.get('off','')}" if ev.get("so") else ev.get("target"),
+                    "arg0": ev.get("x0") or ev.get("r0"),
+                    "ret": ev.get("ret"),
+                }
+            )
+            continue
+        pc = int(str(ev.get("pc") or "0"), 0)
+        if pc in dispatcher_pcs:
+            dropped_dispatcher_events += 1
+            continue
+        kind = pc_kinds.get(pc, "other")
+        mem = ev.get("mem")
+        has_mem = isinstance(mem, dict)
+        if has_mem and mem.get("op") == "R":
+            maddr = int(str(mem.get("addr") or "0"), 0)
+            if maddr >= 0x10000:
+                pg = maddr & ~0xFFF
+                mem_table_reads[(hex(pg), str(mem.get("so") or ""))] += 1
+        if kind in ("crypto", "const") or has_mem:
+            ev["_kind"] = "mem" if has_mem else kind
+            kept.append(ev)
+
+    # 3. Run-Length Encoding (RLE) loop folding over PC sequences (period 1..48)
+    folded_loops: List[Dict[str, Any]] = []
+    skeleton_lines: List[str] = []
+
+    def fmt_ev(ev: Dict[str, Any]) -> str:
+        i = ev.get("i", 0)
+        if ev.get("type") == "ext_call":
+            loc = f"{ev.get('so','')}+{ev.get('off','')}" if ev.get("so") else str(ev.get("target"))
+            return f"[{i:06d}] CALL_EXT {loc} (arg0={ev.get('x0') or ev.get('r0')}) -> {ev.get('ret')}"
+        loc = f"{ev.get('so','')}+{ev.get('off','')}" if ev.get("so") else str(ev.get("pc"))
+        tag = ev.get("_kind", "op").upper()
+        chg = ev.get("chg") or {}
+        chg_s = ", ".join(f"{k}:{v}" for k, v in list(chg.items())[:4])
+        mem = ev.get("mem")
+        mem_s = ""
+        if isinstance(mem, dict):
+            mso = f" ({mem['so']}+{mem['off']})" if mem.get("so") and mem.get("off") else ""
+            mem_s = f" [MEM_{mem.get('op','R')} {mem.get('addr')}{mso} sz={mem.get('sz')} val={mem.get('val')}]"
+        return f"[{i:06d}] {tag:6s} {loc:26s} [{ev.get('op','')}] {chg_s}{mem_s}".rstrip()
+
+    if fold_loops and kept:
+        sig_seq = [
+            ("EXT", ev.get("so"), ev.get("off")) if ev.get("type") == "ext_call" else ("PC", ev.get("pc"))
+            for ev in kept
+        ]
+        idx = 0
+        n = len(kept)
+        while idx < n and len(skeleton_lines) < max_lines:
+            best_p = 0
+            best_reps = 1
+            for p in range(1, min(49, (n - idx) // 2 + 1)):
+                pat = sig_seq[idx : idx + p]
+                reps = 1
+                while idx + (reps + 1) * p <= n and sig_seq[idx + reps * p : idx + (reps + 1) * p] == pat:
+                    reps += 1
+                if reps >= 3 and reps * p > best_reps * max(1, best_p):
+                    best_p = p
+                    best_reps = reps
+            if best_p > 0:
+                first_i = kept[idx].get("i", 0)
+                last_i = kept[idx + best_reps * best_p - 1].get("i", 0)
+                folded_loops.append(
+                    {"start_i": first_i, "end_i": last_i, "period_events": best_p, "repetitions": best_reps}
+                )
+                skeleton_lines.append(
+                    f"=== LOOP x{best_reps} (period={best_p} ops, steps i={first_i}..{last_i}) ==="
+                )
+                for k in range(min(best_p, 8)):
+                    if len(skeleton_lines) >= max_lines:
+                        break
+                    skeleton_lines.append("  " + fmt_ev(kept[idx + k]))
+                if best_p > 8 and len(skeleton_lines) < max_lines:
+                    skeleton_lines.append(f"  ... ({best_p - 8} more ops per iteration)")
+                idx += best_reps * best_p
+            else:
+                skeleton_lines.append(fmt_ev(kept[idx]))
+                idx += 1
+    else:
+        for ev in kept[:max_lines]:
+            skeleton_lines.append(fmt_ev(ev))
+
+    stop_reason = str(footer.get("stop_reason") or "unknown")
+    is_complete = stop_reason in ("returned", "returned_mid_fn", "tail_call_returned", "ret")
+
+    return {
+        "ok": True,
+        "file": str(path),
+        "arch": arch,
+        "so_name": header.get("so_name"),
+        "entry_offset": header.get("offset"),
+        "raw_instructions": raw_insns,
+        "kept_high_snr_events": len(kept),
+        "dispatcher_pcs_count": len(dispatcher_pcs),
+        "dispatcher_events_dropped": dropped_dispatcher_events,
+        "folded_loops_count": len(folded_loops),
+        "folded_loops": folded_loops[:15],
+        "skeleton_lines_count": len(skeleton_lines),
+        "compression_ratio": round(raw_insns / float(max(1, len(skeleton_lines))), 1),
+        "stop_reason": stop_reason,
+        "is_complete": is_complete,
+        "ext_calls": ext_calls[:30],
+        "mem_table_reads": [
+            {"page": pg, "so": so, "reads": cnt}
+            for (pg, so), cnt in mem_table_reads.most_common(12)
+        ],
+        "skeleton_text": "\n".join(skeleton_lines),
+    }
+
+
 STATIC_HOST_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "emulator_pull_artifacts",
@@ -1152,26 +2141,81 @@ STATIC_HOST_TOOLS: List[Dict[str, Any]] = [
         "name": "static_so_inspect",
         "description": (
             "Pure-Python ELF64 & ELF32 static analyzer (+ optional objdump disassembler) for any local .so file "
-            "or a .so inside an .apk. Inspects hardening/JNI/TLS exports (action='summary'), searches exported/imported "
-            "symbols with exact hookable RVAs (action='symbols'), searches .rodata/.data strings with RVAs (action='strings'), "
-            "or disassembles a function by symbol or offset (action='disasm')."
+            "or a .so inside an .apk. Supports: 'summary' (hardening/JNI/TLS exports), 'symbols' (hookable RVAs), "
+            "'strings' (.rodata/.data strings with RVAs), 'crypto_constants' (AES/SM4/SHA256/MD5/ChaCha20/TEA/CRC32/Base64 table RVAs), "
+            "'xref_rva' (ARM64 ADRP+ADD/LDR/ADR/literal cross-references to target_rva), and 'disasm'."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Local path to a .so file (or an .apk file when so_name is provided)"},
                 "so_name": {"type": "string", "description": "Optional .so basename/substring to auto-extract when path is an .apk"},
-                "action": {"type": "string", "description": "'summary' (default) | 'symbols' | 'strings' | 'disasm'"},
-                "filter": {"type": "string", "description": "Optional substring filter for action='symbols' or action='strings'"},
+                "action": {"type": "string", "description": "'summary' (default) | 'symbols' | 'strings' | 'crypto_constants' | 'xref_rva' | 'disasm'"},
+                "filter": {"type": "string", "description": "Optional substring filter for action='symbols', 'strings', or 'crypto_constants'"},
+                "target_rva": {"type": "string", "description": "Target hex RVA (e.g. from strings or crypto_constants) for action='xref_rva'"},
                 "jni_only": {"type": "boolean", "description": "For action='symbols', return only Java_* / JNI_* exports (default false)"},
                 "include_imports": {"type": "boolean", "description": "For action='symbols', include undefined imported symbols (default false)"},
                 "symbol": {"type": "string", "description": "Exported symbol name for action='disasm'"},
-                "offset": {"type": "string", "description": "Hex RVA offset (e.g. '0x14818') for action='disasm'"},
+                "offset": {"type": "string", "description": "Hex RVA offset (e.g. '0x14818') for action='disasm' (or alias for target_rva)"},
                 "length": {"type": "integer", "description": "Bytes to disassemble for action='disasm' (default 160, max 2048)"},
                 "min_len": {"type": "integer", "description": "Minimum string length for action='strings' (default 5)"},
-                "limit": {"type": "integer", "description": "Max items for symbols/strings (default 60, max 300)"},
+                "limit": {"type": "integer", "description": "Max items for symbols/strings/crypto_constants/xref_rva (default 60, max 300)"},
             },
             "required": ["path"],
+        },
+    },
+    {
+        "name": "re_diff_samples",
+        "description": (
+            "Deterministic multi-sample differential & outer-structure analyzer (pure Python on host). "
+            "Feed 2..10 captured signature/ciphertext/buffer samples (hex, Base64, URL-safe Base64, custom Base64, or UTF-8) "
+            "to automatically compute byte stability masks (constant/monotonic/local_diff/avalanche regions), Shannon entropy, "
+            "gzip/zlib/deflate decompression probes, and Protobuf wire-format field detection."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "samples": {"type": "array", "description": "2..10 captured sample strings to compare (e.g. two x-mini/x-s tokens or arg*_post hex buffers)"},
+                "input_encoding": {"type": "string", "description": "'auto' (default) | 'hex' | 'base64' | 'urlsafe_base64' | 'utf8'"},
+                "custom_alphabet": {"type": "string", "description": "Optional 64-character custom Base64 alphabet to decode before diffing"},
+            },
+            "required": ["samples"],
+        },
+    },
+    {
+        "name": "re_inspect_cpp_buffer",
+        "description": (
+            "Deterministic NDK libc++ buffer/descriptor unpacker (pure Python on host). Feed an arg*_pre/arg*_post hex dump "
+            "to automatically decode ARM64 libc++ std::string (SSO inline text OR long heap string), std::vector<T>, or generic "
+            "{ptr, len} descriptors (handling Android 11 0xb4... TBI heap pointers) and emit copy-pasteable follow_ptrs JSON."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hex": {"type": "string", "description": "Hex dump string (e.g. arg0_pre from get_records)"},
+                "arg_index": {"type": "integer", "description": "Argument index 0..9 used when generating follow_ptrs JSON (default 0)"},
+                "arch": {"type": "string", "description": "'arm64' (default) | 'arm32'"},
+            },
+            "required": ["hex"],
+        },
+    },
+    {
+        "name": "re_deobf_asm_trace",
+        "description": (
+            "Deterministic offline OLLVM trace denoiser & loop folder (pure Python on host). Reads a local pulled "
+            "asm_trace_*.jsonl file, strips high-frequency OLLVM flattening dispatcher blocks, RLE-folds repeated loops "
+            "(LOOP xN), and outputs a 50..150 line high-SNR data-transform skeleton (constants, crypto/bitwise ops, CALL_EXT, "
+            "and .rodata table reads) so LLMs can reason without drowning in 50k raw instructions."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "Local filesystem path to pulled asm_trace_*.jsonl"},
+                "max_skeleton_lines": {"type": "integer", "description": "Max skeleton output lines (default 120, max 400)"},
+                "fold_loops": {"type": "boolean", "description": "RLE-fold repeated basic-block cycles (default true)"},
+                "drop_dispatchers": {"type": "boolean", "description": "Strip hot OLLVM flattening dispatcher PCs (default true)"},
+            },
+            "required": ["file"],
         },
     },
 ]

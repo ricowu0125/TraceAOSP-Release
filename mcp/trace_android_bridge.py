@@ -8,12 +8,15 @@ Why this bridge exists:
   a direct HTTP MCP config fails to connect and exposes 0 tools.
 
   This always-online local Stdio MCP server:
-    1. Immediately exposes 6 host lifecycle tools (emulator_status, emulator_start,
-       emulator_stop, emulator_devices, emulator_install_apk, emulator_install_release)
-       plus all 46 on-device TraceAOSP tools from an offline schema snapshot (refreshed
-       automatically whenever the device connects).
-    2. Self-heals `adb forward tcp:<port> tcp:60149` transparently when a device is online.
-    3. Auto-wakes our custom TraceAOSP AVD automatically if the Agent invokes any on-device
+    1. Immediately exposes 13 host lifecycle/static/RE-macro tools (emulator_*, static_*,
+       re_diff_samples, re_inspect_cpp_buffer, re_deobf_asm_trace) plus all 53 on-device
+       TraceAOSP tools (= 66 tools total in default TRACEAOSP_TOOL_PROFILE=full) from an
+       offline schema snapshot (refreshed automatically whenever the device connects).
+    2. Optional opt-in TRACEAOSP_TOOL_PROFILE=re|automation narrows tools/list exposure
+       for smaller/weaker models while keeping default 'full' 100% intact for frontier LLMs
+       (tools/call always allows every tool regardless of profile).
+    3. Self-heals `adb forward tcp:<port> tcp:60149` transparently when a device is online.
+    4. Auto-wakes our custom TraceAOSP AVD automatically if the Agent invokes any on-device
        tool while the emulator is closed (controlled by TRACEAOSP_AUTO_START=1).
 """
 
@@ -53,7 +56,131 @@ DEFAULT_GPU = os.environ.get(
 )
 AUTO_START = os.environ.get("TRACEAOSP_AUTO_START", "1") != "0"
 AUTO_STOP_ON_EXIT = os.environ.get("TRACEAOSP_AUTO_STOP_ON_EXIT", "1") != "0"
+TOOL_PROFILE = os.environ.get("TRACEAOSP_TOOL_PROFILE", "full").strip().lower() or "full"
 GITHUB_REPO = os.environ.get("TRACEAOSP_GITHUB_REPO", "ricowu0125/TraceAOSP-Release")
+
+# Optional opt-in tool view profiles applied ONLY to tools/list (default 'full' exposes 100% of tools;
+# tools/call NEVER blocks any tool regardless of profile!).
+_PROFILE_RE_ALLOW = {
+    # Host lifecycle & static/RE macro tools (13)
+    "emulator_status",
+    "emulator_start",
+    "emulator_stop",
+    "emulator_devices",
+    "emulator_install_apk",
+    "emulator_install_release",
+    "emulator_pull_artifacts",
+    "static_dex_search",
+    "static_dex_decompile",
+    "static_so_inspect",
+    "re_diff_samples",
+    "re_inspect_cpp_buffer",
+    "re_deobf_asm_trace",
+    # On-device RE core (~25): discovery, hooks, forensics, capture, essential UI + anti-fraud reset
+    "device_info",
+    "list_processes",
+    "list_modules",
+    "list_jni_natives",
+    "app_launch",
+    "app_stop",
+    "wait_for",
+    "read_memory",
+    "dump_so",
+    "trace_set_config",
+    "trace_set_gate",
+    "trace_add_hook",
+    "trace_remove_hook",
+    "trace_list_hooks",
+    "trace_add_java_hook",
+    "trace_remove_java_hook",
+    "trace_list_java_hooks",
+    "get_java_trace",
+    "get_summary",
+    "get_records",
+    "slice_algo_trace",
+    "get_asm_trace",
+    "list_dumps",
+    "net_pcap_start",
+    "net_pcap_stop",
+    "net_set_quic_block",
+    "net_diagnose_capture",
+    "net_get_http_flows",
+    "get_tls_flows",
+    "device_screenshot",
+    "device_interactive_elements",
+    "device_interact",
+    "device_tap",
+    "device_input_text",
+    "device_keyevent",
+    "device_new_identity",
+}
+
+_PROFILE_AUTOMATION_ALLOW = {
+    "emulator_status",
+    "emulator_start",
+    "emulator_stop",
+    "emulator_devices",
+    "emulator_install_apk",
+    "emulator_install_release",
+    "device_info",
+    "list_packages",
+    "list_processes",
+    "app_launch",
+    "app_stop",
+    "device_screenshot",
+    "device_interactive_elements",
+    "device_interact",
+    "device_ui_tree",
+    "device_tap",
+    "device_swipe",
+    "device_input_text",
+    "device_keyevent",
+    "device_screen_state",
+    "device_open_url",
+    "device_set_proxy",
+    "device_new_identity",
+    "device_profile_get",
+    "device_profile_list_presets",
+    "device_profile_manage",
+    "device_profile_reset",
+    "net_pcap_start",
+    "net_pcap_stop",
+    "net_get_http_flows",
+    "net_add_ca_cert",
+    "net_list_ca_certs",
+    "net_remove_ca_cert",
+}
+
+
+def filter_tools_for_profile(
+    tools: List[Dict[str, Any]], profile: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    prof = (profile if profile is not None else TOOL_PROFILE).strip().lower()
+    if not prof or prof == "full":
+        return tools
+    if prof == "re":
+        return [t for t in tools if t.get("name") in _PROFILE_RE_ALLOW]
+    if prof == "automation":
+        return [t for t in tools if t.get("name") in _PROFILE_AUTOMATION_ALLOW]
+    return tools
+
+
+def check_skill_sync_drift() -> None:
+    """Warn gently on stderr if repo SKILL.md differs from installed ~/.gemini/config/skills copy."""
+    repo_skill = REPO_DIR / "plugins" / "trace-android" / "skills" / "trace-android" / "SKILL.md"
+    installed_skill = Path.home() / ".gemini" / "config" / "skills" / "trace-android" / "SKILL.md"
+    if not repo_skill.is_file() or not installed_skill.is_file():
+        return
+    try:
+        h_repo = hashlib.sha256(repo_skill.read_bytes()).hexdigest()[:12]
+        h_inst = hashlib.sha256(installed_skill.read_bytes()).hexdigest()[:12]
+        if h_repo != h_inst:
+            log_err(
+                f"Notice: installed SKILL.md ({h_inst}) differs from repo ({h_repo}); "
+                "run `./scripts/setup_agent.sh --sync-skill` to sync."
+            )
+    except Exception:
+        pass
 
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _ACTIVE_SERIAL: Optional[str] = os.environ.get("TRACEAOSP_SERIAL") or None
@@ -1059,6 +1186,9 @@ HOST_DISPATCH = {
     "static_dex_search": static_tools.tool_static_dex_search,
     "static_dex_decompile": static_tools.tool_static_dex_decompile,
     "static_so_inspect": _handle_static_so_inspect,
+    "re_diff_samples": static_tools.tool_re_diff_samples,
+    "re_inspect_cpp_buffer": static_tools.tool_re_inspect_cpp_buffer,
+    "re_deobf_asm_trace": static_tools.tool_re_deobf_asm_trace,
 }
 
 
@@ -1567,10 +1697,11 @@ def handle_rpc(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if method == "tools/list":
         maybe_refresh_live_schema(DEFAULT_PORT)
         dev_tools, _ = load_offline_device_schema()
+        all_tools = filter_tools_for_profile(HOST_TOOLS + dev_tools)
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
-            "result": {"tools": HOST_TOOLS + dev_tools},
+            "result": {"tools": all_tools},
         }
 
     if method == "tools/call":
@@ -1637,6 +1768,7 @@ def write_mcp_message(stdout_buf, msg: Dict[str, Any], use_content_length: bool)
 
 
 def main() -> None:
+    check_skill_sync_drift()
     stdin_buf = sys.stdin.buffer
     stdout_buf = sys.stdout.buffer
     try:
