@@ -319,18 +319,37 @@ def decode_arm64_rw(
         add_w(_gpr(rd))
         matched = True
 
-    # 16. Loads & Stores (all 6 ARM64 families)
+    # 16a. ARMv8.1 LSE Atomic RMW Ops: LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN/SWP (+ ST* aliases)
+    elif (op & 0x3F200C00) == 0x38200000 and (((op >> 15) & 1) == 0 or _bits(op, 14, 12) == 0):
+        matched = True
+        rs = rm  # bits[20:16]
+        rt = rd  # bits[4:0]
+        add_r(_gpr(rs))
+        add_w(_gpr(rt))  # receives old memory value (skipped if XZR/WZR)
+        base_r = _gpr(rn, sp_is_31=True)
+        if base_r and base_r != "sp":
+            index_regs.add(base_r)
+        if isinstance(mem, dict):
+            maddr = _untag_va(_parse_int(mem.get("addr")))
+            msz = max(1, min(64, int(mem.get("sz") or (1 << _bits(op, 31, 30)))))
+            if maddr >= 0x1000:
+                for b in range(maddr, maddr + msz):
+                    read_mem.add(b)
+                    write_mem.add(b)
+
+    # 16b. Loads & Stores (all ARM64 families + Exclusive + Ordered LDAR/STLR + ARMv8.1 LSE CAS/CASP)
     elif (
         (op & 0x3B000000) in (0x18000000, 0x39000000)
         or (op & 0x3B200000) == 0x38000000
         or (op & 0x3B200C00) == 0x38200800
         or (op & 0x3A000000) == 0x28000000
-        or (op & 0x3F800000) == 0x08000000
+        or (op & 0x3F000000) == 0x08000000
     ):
         matched = True
         is_pair = False
         is_fp = False
         is_write = False
+        is_rmw = False
         rt1 = rd
         rt2 = ra
         # Detect register-offset index register (e.g. S-box `ldrb w0, [x8, x9]`)
@@ -344,11 +363,36 @@ def decode_arm64_rw(
         elif (op & 0x3B000000) == 0x18000000:  # Literal load
             is_fp = ((op >> 26) & 1) != 0
             is_write = False
-        elif (op & 0x3F800000) == 0x08000000:  # Exclusive
-            is_write = ((op >> 22) & 1) == 0
-            is_pair = ((op >> 21) & 1) != 0
-            if is_write:
-                add_w(_gpr(rm))  # status register Rs
+        elif (op & 0x3F000000) == 0x08000000:  # Exclusive / Ordered / CAS / CASP
+            size_f = _bits(op, 31, 30)
+            o2 = (op >> 23) & 1
+            l_bit = (op >> 22) & 1
+            o1 = (op >> 21) & 1
+            if o2 == 0 and (o1 == 0 or (size_f & 2) != 0):
+                # Single/Pair Exclusive: LDXR/LDAXR/STXR/STLXR/LDXP/LDAXP/STXP/STLXP
+                is_write = (l_bit == 0)
+                is_pair = (o1 != 0)
+                if is_write:
+                    add_w(_gpr(rm))  # status register Rs
+            elif o2 == 0 and o1 == 1 and (size_f & 2) == 0 and ra == 31:
+                # ARMv8.1 LSE CASP
+                is_rmw = True
+                is_pair = True
+                add_r(_gpr(rm))
+                add_r(_gpr((rm + 1) & 31))
+                add_r(_gpr(rd))
+                add_r(_gpr((rd + 1) & 31))
+                add_w(_gpr(rm))
+                add_w(_gpr((rm + 1) & 31))
+            elif o2 == 1 and o1 == 1 and ra == 31:
+                # ARMv8.1 LSE CAS
+                is_rmw = True
+                add_r(_gpr(rm))
+                add_r(_gpr(rd))
+                add_w(_gpr(rm))
+            else:
+                # Ordered LDAR/STLR/LDLAR/STLLR
+                is_write = (l_bit == 0)
         elif (op & 0x3A000000) == 0x28000000:  # LDP/STP
             is_pair = True
             is_fp = ((op >> 26) & 1) != 0
@@ -361,17 +405,19 @@ def decode_arm64_rw(
         def reg_for_t(ridx: int) -> Optional[str]:
             return f"q{ridx}" if is_fp else _gpr(ridx)
 
-        if is_write:
-            add_r(reg_for_t(rt1))
-            if is_pair:
-                add_r(reg_for_t(rt2))
+        if not is_rmw:
+            if is_write:
+                add_r(reg_for_t(rt1))
+                if is_pair:
+                    add_r(reg_for_t(rt2))
+            else:
+                add_w(reg_for_t(rt1))
+                if is_pair:
+                    add_w(reg_for_t(rt2))
+                base_r = _gpr(rn, sp_is_31=True)
+                if base_r and base_r != "sp":
+                    index_regs.add(base_r)
         else:
-            add_w(reg_for_t(rt1))
-            if is_pair:
-                add_w(reg_for_t(rt2))
-            # If base reg Rn is NOT sp and this is an indexed table read, track index_regs
-            # Also for non-sp register-immediate loads after table base addition (e.g. `add x8, x_sbox, x_idx; ldrb w0, [x8]`),
-            # include base Rn in index_regs when Rn != sp so S-box taint propagates cleanly!
             base_r = _gpr(rn, sp_is_31=True)
             if base_r and base_r != "sp":
                 index_regs.add(base_r)
@@ -381,9 +427,15 @@ def decode_arm64_rw(
             msz = max(1, min(64, int(mem.get("sz") or 8)))
             total_sz = msz * 2 if (is_pair or "val2" in mem) else msz
             if maddr >= 0x1000:
-                target_set = write_mem if (mem.get("op") == "W" or is_write) else read_mem
-                for b in range(maddr, maddr + total_sz):
-                    target_set.add(b)
+                mop = mem.get("op")
+                if is_rmw or mop == "RW":
+                    for b in range(maddr, maddr + total_sz):
+                        read_mem.add(b)
+                        write_mem.add(b)
+                else:
+                    target_set = write_mem if (mop == "W" or is_write) else read_mem
+                    for b in range(maddr, maddr + total_sz):
+                        target_set.add(b)
 
     # 17. ARMv8 Crypto (AES/SHA) & NEON SIMD
     elif (op & 0xFF3E0C00) == 0x4E280800:  # AESE / AESD / AESMC / AESIMC

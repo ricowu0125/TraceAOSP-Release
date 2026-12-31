@@ -311,6 +311,10 @@
             "description": "Optional per-arg dump sizes (0..65536) overriding dump_mem_bytes, e.g. [64, 65536] (0 skips that arg; also accepts object map like {'1': 65536}; works in call/entry_only/asm_trace)",
             "type": "array"
           },
+          "enabled": {
+            "description": "Whether this hook rule is enabled (default true; set false to disable without removing the rule)",
+            "type": "boolean"
+          },
           "filter_tid": {
             "description": "Optional thread ID filter (>0 = only trace hits on this exact tid; non-matching threads bypass cleanly without consuming max_hits)",
             "type": "integer"
@@ -324,7 +328,7 @@
             "type": "array"
           },
           "hooks": {
-            "description": "Batch mode: array of hook objects ({so_name, offset/offsets/symbol/symbols/address, pid, mode, arg_count, dump_mem_bytes, dump_mem_bytes_per_arg, follow_ptrs, arg_ptr_mask, backtrace, max_hits, sample_rate, count_only, filter_tid, lock_first_tid, reg_filter, max_instructions, max_duration_ms, max_bytes_mb, follow_calls, asm_trace_mem, mem_samples, ring_buffer_size, stop_offset, log_range}) across multiple .so files in one atomic update",
+            "description": "Batch mode: array of hook objects ({so_name, offset/offsets/symbol/symbols/address, pid, enabled, mode, arg_count, dump_mem_bytes, dump_mem_bytes_per_arg, follow_ptrs, arg_ptr_mask, backtrace, max_hits, max_lifetime_hits, sample_rate, count_only, filter_tid, lock_first_tid, reg_filter, max_instructions, max_duration_ms, max_bytes_mb, follow_calls, asm_trace_mem, mem_samples, ring_buffer_size, stop_offset, log_range}) across multiple .so files in one atomic update",
             "type": "array"
           },
           "lock_first_tid": {
@@ -349,6 +353,10 @@
           },
           "max_instructions": {
             "description": "For mode='asm_trace': max instructions per call (default 20000 when omitted; set 0 for UNLIMITED or any positive 64-bit count with no artificial upper cap)",
+            "type": "integer"
+          },
+          "max_lifetime_hits": {
+            "description": "Optional cross-PID lifetime hit cap (default 0 = unlimited across restarts; when >0, once reached this hook stops firing and skips patching in all future PIDs automatically)",
             "type": "integer"
           },
           "mem_samples": {
@@ -405,7 +413,7 @@
       "name": "trace_add_hook"
     },
     {
-      "description": "Remove a configured native hook by hook_id (or clear_all=true). Restores original bytes in running processes and optionally deletes associated asm_trace_*.jsonl dump files (clean_traces=true).",
+      "description": "Remove or disable native hook(s) by hook_id, clear_exhausted=true (clean finished hooks so they stop re-arming in future PIDs), or clear_all=true. Restores original bytes in running processes and optionally deletes associated asm_trace_*.jsonl dump files (clean_traces=true).",
       "inputSchema": {
         "properties": {
           "clean_traces": {
@@ -413,11 +421,19 @@
             "type": "boolean"
           },
           "clear_all": {
-            "description": "If true, remove all configured hooks",
+            "description": "If true, remove (or disable) all configured hooks",
+            "type": "boolean"
+          },
+          "clear_exhausted": {
+            "description": "If true, remove (or disable) all hooks that have already reached max_hits or max_lifetime_hits",
+            "type": "boolean"
+          },
+          "disable_only": {
+            "description": "If true, set enabled=false instead of deleting the hook rule (unarms live & stops future PIDs from arming it)",
             "type": "boolean"
           },
           "hook_id": {
-            "description": "Hook ID to remove",
+            "description": "Hook ID to remove (or disable when disable_only=true)",
             "type": "integer"
           }
         },
@@ -426,9 +442,26 @@
       "name": "trace_remove_hook"
     },
     {
-      "description": "List all configured native hooks in /data/local/trace_aosp/config.json enriched with live per-PID runtime status from the active session (hits_logged, hits_alive, hits_by_pid, exhausted, armed_now, dead_armed_pids, target_addr_by_pid, failed_reasons).",
+      "description": "List configured native hooks in /data/local/trace_aosp/config.json enriched with live per-PID & lifetime status (hits_logged_total, hits_alive, hits_by_pid, exhausted, armed_now, dead_armed_pids, target_addr_by_pid, failed_reasons). Supports hook_id, status, compact=true, and fields=[...] to keep responses tiny.",
       "inputSchema": {
-        "properties": {},
+        "properties": {
+          "compact": {
+            "description": "If true, omit historical dead-PID maps and verbose sub-configs to reduce response size ~10x (default false)",
+            "type": "boolean"
+          },
+          "fields": {
+            "description": "Optional list of fields to keep per hook (e.g. ['id','so_name','offset','status','hits_alive','hits_logged_total','max_hits','armed_now'])",
+            "type": "array"
+          },
+          "hook_id": {
+            "description": "Optional hook_id filter to return only a single hook",
+            "type": "integer"
+          },
+          "status": {
+            "description": "Optional status filter: 'armed' | 'pending' | 'exhausted' | 'disabled' | 'failed' | 'armed_exited'",
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "name": "trace_list_hooks"
@@ -453,12 +486,20 @@
             "description": "Java class name/substring (e.g. 'com.example.SignUtil', 'javax.crypto.Cipher', 'Lcom/foo/Bar;', or '*')",
             "type": "string"
           },
+          "enabled": {
+            "description": "Whether this Java hook rule is enabled (default true; set false to disable without removing)",
+            "type": "boolean"
+          },
           "hooks": {
-            "description": "Batch mode: array of Java hook objects ({class_name, method_name/methods, signature, capture_args, capture_ret, backtrace, max_hits, override_mode, override_type, override_int, override_str}) across multiple classes in one atomic update",
+            "description": "Batch mode: array of Java hook objects ({class_name, method_name/methods, signature, enabled, capture_args, capture_ret, backtrace, max_hits, max_lifetime_hits, override_mode, override_type, override_int, override_str}) across multiple classes in one atomic update",
             "type": "array"
           },
           "max_hits": {
-            "description": "Optional hit cap (0 = unlimited)",
+            "description": "Optional per-PID hit cap (0 = unlimited)",
+            "type": "integer"
+          },
+          "max_lifetime_hits": {
+            "description": "Optional cross-PID lifetime hit cap (default 0 = unlimited across restarts; once reached skips arming in future PIDs)",
             "type": "integer"
           },
           "method_name": {
@@ -495,15 +536,23 @@
       "name": "trace_add_java_hook"
     },
     {
-      "description": "Remove a configured Java class/method hook by hook_id (or clear_all=true).",
+      "description": "Remove or disable Java class/method hook(s) by hook_id, clear_exhausted=true, or clear_all=true.",
       "inputSchema": {
         "properties": {
           "clear_all": {
-            "description": "If true, remove all configured Java hooks",
+            "description": "If true, remove (or disable) all configured Java hooks",
+            "type": "boolean"
+          },
+          "clear_exhausted": {
+            "description": "If true, remove (or disable) all Java hooks that have reached max_hits or max_lifetime_hits",
+            "type": "boolean"
+          },
+          "disable_only": {
+            "description": "If true, set enabled=false instead of deleting the Java hook rule",
             "type": "boolean"
           },
           "hook_id": {
-            "description": "Java hook ID to remove",
+            "description": "Java hook ID to remove (or disable when disable_only=true)",
             "type": "integer"
           }
         },
@@ -512,9 +561,26 @@
       "name": "trace_remove_java_hook"
     },
     {
-      "description": "List all configured Java class/method hooks in /data/local/trace_aosp/config.json enriched with live runtime status from the active session (hits_logged, exhausted, seen_pids, alive_pids, native_warning).",
+      "description": "List configured Java class/method hooks in /data/local/trace_aosp/config.json enriched with live per-PID & lifetime runtime status (hits_logged_total, hits_alive, hits_by_pid, armed_now, armed_pids, dead_armed_pids, failed_reasons, pending_reason, exhausted, native_warning). Supports hook_id, status, compact=true, and fields=[...].",
       "inputSchema": {
-        "properties": {},
+        "properties": {
+          "compact": {
+            "description": "If true, omit historical dead-PID maps and armed_methods lists to keep response small (default false)",
+            "type": "boolean"
+          },
+          "fields": {
+            "description": "Optional list of fields to keep per Java hook (e.g. ['id','class_name','method_name','status','hits_alive','hits_logged_total','armed_now','failed_reasons'])",
+            "type": "array"
+          },
+          "hook_id": {
+            "description": "Optional Java hook_id filter to return only a single hook",
+            "type": "integer"
+          },
+          "status": {
+            "description": "Optional status filter: 'active' | 'armed' | 'pending' | 'exhausted' | 'disabled' | 'failed' | 'native_skipped' | 'armed_exited' | 'seen_exited'",
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "name": "trace_list_java_hooks"

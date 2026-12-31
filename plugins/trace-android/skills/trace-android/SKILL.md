@@ -116,7 +116,7 @@ closed loop in strict order — **never jump straight to `asm_trace` on a top-le
 ### Anti-False-Negative Guardrail (Never Misread Empty Results)
 Whenever `get_records`, `get_java_trace`, `follow_ptrs`, or `get_asm_trace` returns **0 records or empty fields**, **DO NOT conclude** *"the function was not called / pointer is null / algorithm is elsewhere"*! Always verify:
 1. Read the auto-attached `diagnostic` block in `get_records` / `get_java_trace` / `get_asm_trace` (includes `recent_exit_info` to surface `APP CRASH(NATIVE)`).
-2. Call `trace_list_hooks()` / `trace_list_java_hooks()` — check `status`, `armed_now`, `dead_armed_pids`, `hits_by_pid`, `hits_alive`, `target_addr_by_pid`, `exhausted` (per-PID!), and `failed_reasons`.
+2. Call `trace_list_hooks(compact=true)` / `trace_list_java_hooks(compact=true)` (or filter with `hook_id=` / `status=` / `fields=[...]`) — check `status`, `armed_now`, `dead_armed_pids`, `hits_by_pid`, `hits_alive`, `hits_logged_total`, `target_addr_by_pid`, `exhausted` (`per_pid` / `lifetime`), `failed_reasons`, and `pending_reason`. Clean up finished hooks between stages with `trace_remove_hook(clear_exhausted=true)` / `trace_remove_java_hook(clear_exhausted=true)` (or set `max_lifetime_hits` / `disable_only=true`) so old hooks never pollute restarted processes.
 3. Call `list_processes()` — confirm whether the target app spawned a sibling/child process or restarted under a new PID.
 4. Check `use_gate` (is `.gate` open?), `truncated_at` / `truncated_mem`, and `asm_trace_throttled` events.
 

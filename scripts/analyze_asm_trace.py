@@ -263,7 +263,7 @@ def analyze_asm_trace_file(
             if isinstance(mem, dict):
                 mop = mem.get("op")
                 maddr = _parse_hex(mem.get("addr"))
-                if mop == "R":
+                if mop in ("R", "RW"):
                     mem_reads_total += 1
                     if maddr >= 0x10000:
                         page = maddr & ~0xFFF
@@ -280,7 +280,7 @@ def analyze_asm_trace_file(
                                 b[0] = maddr
                             if maddr > b[1]:
                                 b[1] = maddr
-                elif mop == "W":
+                if mop in ("W", "RW"):
                     mem_writes_total += 1
 
     flush_bucket()
@@ -431,9 +431,12 @@ def export_compact_trace_file(src_path: Path, dst_path: Path) -> int:
                         ann_parts.append(f"{k}={v}")
                 mem = row.get("mem")
                 if isinstance(mem, dict):
-                    mop = "mem_w" if mem.get("op") == "W" else "mem_r"
+                    raw_op = mem.get("op")
+                    mop = "mem_rw" if raw_op == "RW" else ("mem_w" if raw_op == "W" else "mem_r")
                     mp = f"{mop}[{mem.get('addr')}:{mem.get('sz')}]"
-                    if "val" in mem:
+                    if "old" in mem:
+                        mp += f"={mem['old']}->{mem.get('val', '')}"
+                    elif "val" in mem:
                         mp += f"={mem['val']}"
                     if "val2" in mem:
                         mp += f",{mem['val2']}"

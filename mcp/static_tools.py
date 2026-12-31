@@ -1219,6 +1219,26 @@ def _http_pull_trace_path(
     return pulled_files, None
 
 
+def _resolve_remote_local_dst(dest_dir: Path, remote_path: str, suffix: str = "") -> Path:
+    """Resolve a collision-free local destination path for remote_path.
+
+    Preserves relative subpaths under /data/local/trace_aosp/sessions/<sid>/<rel> so pulling
+    java/trace_pid_7512.jsonl and native/trace_pid_7512.jsonl into the same dest_dir NEVER
+    overwrites one with the other (e.g. dest_dir/java/trace_pid_7512.jsonl vs
+    dest_dir/native/trace_pid_7512.jsonl).
+    """
+    norm = remote_path.rstrip("/")
+    m = re.match(r"^/data/local/trace_aosp/sessions/[^/]+/(.+)$", norm)
+    if m:
+        rel_parts = [p for p in Path(m.group(1)).parts if p not in ("", ".", "..")]
+        if rel_parts:
+            if suffix:
+                rel_parts[-1] = rel_parts[-1] + suffix
+            return dest_dir.joinpath(*rel_parts)
+    base_name = Path(norm).name or "artifact"
+    return dest_dir / (base_name + suffix)
+
+
 def tool_emulator_pull_artifacts(
     args: Dict[str, Any],
     adb: Optional[str],
@@ -1345,7 +1365,8 @@ def tool_emulator_pull_artifacts(
                 else:
                     shell_cmd = f"tail -n +{s} {safe_rpath}"
                     suffix = f".L{s}-end"
-            local_dst = dest_dir / (Path(remote_path).name + suffix)
+            local_dst = _resolve_remote_local_dst(dest_dir, remote_path, suffix=suffix)
+            local_dst.parent.mkdir(parents=True, exist_ok=True)
             adb_ok = False
             adb_err = ""
             brc, bout, berr = _run_adb_bytes(adb, serial, ["exec-out", "sh", "-c", shell_cmd], timeout=300.0)
@@ -1370,7 +1391,7 @@ def tool_emulator_pull_artifacts(
                 else:
                     errors.append(f"incremental pull {remote_path} failed: {adb_err}")
         else:
-            local_dst = dest_dir / Path(remote_path).name
+            local_dst = _resolve_remote_local_dst(dest_dir, remote_path)
             if _pull_remote_item(remote_path, local_dst, timeout_s=1800.0):
                 if delete_after_pull and remote_path.startswith("/data/local/trace_aosp/sessions/") and ".." not in remote_path:
                     safe_del = "'" + remote_path.replace("'", "'\\''") + "'"
