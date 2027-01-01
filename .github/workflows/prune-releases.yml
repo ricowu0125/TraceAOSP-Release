@@ -1,0 +1,104 @@
+name: Prune Old Releases
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      keep_count:
+        description: "Number of latest published releases to keep"
+        required: false
+        default: "3"
+        type: string
+      delete_tags:
+        description: "Also delete corresponding git tags for pruned releases"
+        required: false
+        default: true
+        type: boolean
+      dry_run:
+        description: "List releases that would be pruned without deleting"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Keep only the latest N releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          KEEP_COUNT: ${{ inputs.keep_count || '3' }}
+          DELETE_TAGS: ${{ inputs.delete_tags == false && 'false' || 'true' }}
+          DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["REPO"]
+          keep = max(1, int(os.environ.get("KEEP_COUNT", "3") or "3"))
+          delete_tags = os.environ.get("DELETE_TAGS", "true").lower() == "true"
+          dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
+
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "traceaosp-release-pruner",
+          }
+
+          def api(method: str, url: str):
+              req = urllib.request.Request(url, method=method, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  body = resp.read()
+                  return resp.status, json.loads(body.decode("utf-8")) if body else None
+
+          releases = []
+          page = 1
+          while True:
+              _, batch = api("GET", f"https://api.github.com/repos/{repo}/releases?per_page=100&page={page}")
+              if not batch:
+                  break
+              releases.extend(batch)
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          published = [r for r in releases if not r.get("draft")]
+          published.sort(key=lambda r: (r.get("published_at") or r.get("created_at") or "", r.get("id", 0)), reverse=True)
+
+          kept = published[:keep]
+          to_delete = published[keep:]
+
+          print(f"Total published releases: {len(published)} | keeping latest {len(kept)}: {[r['tag_name'] for r in kept]}")
+          print(f"Pruning {len(to_delete)} older release(s): {[r['tag_name'] for r in to_delete]}")
+
+          if dry_run:
+              print("Dry-run enabled; no releases deleted.")
+              raise SystemExit(0)
+
+          for r in to_delete:
+              rid = r["id"]
+              tag = r["tag_name"]
+              print(f"Deleting release {tag} (id={rid})...")
+              api("DELETE", f"https://api.github.com/repos/{repo}/releases/{rid}")
+              if delete_tags and tag:
+                  qtag = urllib.parse.quote(tag, safe="")
+                  try:
+                      print(f"Deleting tag ref tags/{tag}...")
+                      api("DELETE", f"https://api.github.com/repos/{repo}/git/refs/tags/{qtag}")
+                  except urllib.error.HTTPError as e:
+                      if e.code != 422 and e.code != 404:
+                          raise
+                      print(f"Tag {tag} already absent (HTTP {e.code}).")
+          print("Done.")
+          PY
