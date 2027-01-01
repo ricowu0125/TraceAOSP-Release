@@ -26,7 +26,7 @@ Before booting the emulator, check whether static analysis alone is faster:
   1. Prefer `ida-mcp` or `rea` if available for F5 pseudo-code & Xrefs.
   2. Otherwise use built-in zero-GUI host tools: `static_dex_search`,
      `static_dex_decompile`, and `static_so_inspect` (`summary`, `symbols`, `strings`,
-     `crypto_constants`, `xref_rva`, `disasm`).
+     `crypto_constants`, `tls_signatures`, `xref_rva`, `disasm`).
 - **Boot TraceAOSP** when you genuinely need a Runtime Oracle:
   - Capturing real online requests/signatures behind SSL Pinning, bundled BoringSSL, QUIC,
     or anti-fraud checks (**Ground Truth**).
@@ -60,7 +60,7 @@ Whenever dynamic execution or phone control is needed:
 - Commercial app traces routinely reach **hundreds of MB to 10+ GB**; on-device parsing wastes phone CPU/RAM and `get_asm_trace` automatically blocks files > 4 MB with `pull_required=true`.
 - **Mandatory 3-step pipeline for ALL captures and traces**:
   1. **Record on device**: Configure hooks/capture (`trace_set_config`, `net_pcap_start`, `trace_add_hook`), trigger target action, stop capture/app (`net_pcap_stop`, `app_stop`), and check lightweight inventory ONLY (`get_summary`, `list_dumps`).
-  2. **Pull to local host**: Call **`emulator_pull_artifacts(session_logs=true)`** (pulls `native/`, `java/`, `net/` `.pcap`+`packets.jsonl`+`tls_flows*.jsonl`, `dumps/` `asm_trace_*.jsonl`+`.bin`+`.dex`, `modules.jsonl`, `jni_map.jsonl` into `~/TraceAOSP_Artifacts/<label>/session/`) or **`emulator_pull_artifacts(remote_path="...", delete_after_pull=true)`** for individual multi-GB trace files.
+  2. **Pull to current working directory**: Call **`emulator_pull_artifacts(session_logs=true, dest_dir="<current_working_dir>/trace_artifacts")`** (defaults to `./trace_artifacts/<label>/session/`, NEVER `~/TraceAOSP_Artifacts/`; pulls `native/`, `java/`, `net/` `.pcap`+`packets.jsonl`+`tls_flows*.jsonl`, `dumps/` `asm_trace_*.jsonl`+`.bin`+`.dex`, `modules.jsonl`, `jni_map.jsonl`) or **`emulator_pull_artifacts(remote_path="...", dest_dir="<current_working_dir>/trace_artifacts", delete_after_pull=true)`** for individual multi-GB trace files.
   3. **Analyze 100% locally on host**: Run O(1)-RAM host analyzers (`scripts/analyze_asm_trace.py`, `scripts/taint_asm_trace.py`, `re_taint_trace`, `re_deobf_asm_trace`, `re_diff_samples`, `re_inspect_cpp_buffer`, local Python / `rg` / `tshark` / Wireshark).
 
 ## 2. Algorithm Reverse-Engineering 4-Level Escalation Ladder (Mandatory Discipline)
@@ -78,18 +78,23 @@ closed loop in strict order — **never jump straight to `asm_trace` on a top-le
 - Form concrete hypotheses: candidate entry RVA, sub-functions, and descriptor struct layouts.
 
 ### Level 2 — Runtime Ground Truth Capture → Pull to Host
-- Capture real traffic passively on device first (`trace_set_config(target_package="<pkg>", profile="light", new_session=true)` + `net_pcap_start(target_package="<pkg>", save_pcap=true)` + `app_launch`).
+- Capture real traffic passively on device first (`trace_set_config(target_package="<pkg>", profile="light", new_session=true)` + `net_pcap_start(target_package="<pkg>", save_pcap=true, host_exclude=[...])` + `app_launch`).
+  - **Multi-host filtering & disk control**: `net_pcap_start` supports `host_include: [...]`, `host_exclude: [...]` (drop video/CDN floods before counting), `save_jsonl=false` (saves ONLY `.pcap` in `LINKTYPE_LINUX_SLL=113` with ~40% less disk I/O), `max_packets` (default `0`=unlimited), and `max_bytes_mb` (default `512`). UDP/QUIC flows auto-sniff gQUIC `CHLO` `SNI` even when DNS is cached.
+  - **Truncation check**: Always check `stop_reason` (`manual | max_packets | max_bytes | disk_full`) and `truncated` on `net_pcap_stop()` / `net_pcap_status()` / `get_summary().pcap_status`.
 - Escalate network capture **only** when `net_pcap_stop()` / `net_diagnose_capture()` flags:
-  - `QUIC_BYPASS` → `net_set_quic_block(enabled=true, target_package="<pkg>")`
-  - `BUNDLED_TLS_NOT_HOOKED` → `trace_set_config(auto_hook_bundled_tls=true)`
-  - `UNHOOKED_BUNDLED_TLS_LIB` → targeted hooks or MITM CA (`net_add_ca_cert` + `device_set_proxy`)
+  - `QUIC_BYPASS` (system BoringSSL app only) → `net_set_quic_block(enabled=true, target_package="<pkg>")`. **WARNING**: Do NOT block QUIC if `undecrypted_tcp_hosts` or stripped bundled TLS/gQUIC libraries are also flagged — blocking QUIC drops QUIC capture while TCP fallback still bypasses `trace_tls`!
+  - `BUNDLED_TLS_NOT_HOOKED` (exported symbols) → `trace_set_config(auto_hook_bundled_tls=true)`.
+  - `UNHOOKED_BUNDLED_TLS_LIB` / `UNDECRYPTED_TLS_TRAFFIC` (stripped static BoringSSL/gQUIC, e.g. `detection_source="binary_fingerprint"`) → pull the `.so` and run `static_so_inspect(path=..., action="tls_signatures")` on host to locate `CryptoUtils::DeriveKeys` / TLS keylog / `SSL_read` RVAs, hook via `trace_add_hook`, keep QUIC unblocked, pull `.pcap` + `native/` logs to `./trace_artifacts/`, and decrypt offline with **`python3 scripts/decrypt_pcap_quic.py decrypt-gquic <capture.pcap> --hooks <native_trace.jsonl>`** (or `inspect-sll` for LINKTYPE_LINUX_SLL=113 parsing and `decode-hpack` for RFC 7541 HPACK).
 - Collect `list_modules(pid)`, `list_jni_natives()`, and any unpacked DEX/`.so` (`dump_so`) to feed back into Level 1.
-- **Pull ALL captures & logs to host first**: Call `emulator_pull_artifacts(session_logs=true)` and inspect `session/net/tls_flows*.jsonl`, `session/net/packets.jsonl`, `session/net/*.pcap`, `session/java/`, and `session/native/` **locally on the host** (Python / `tshark` / `rg`) to extract Ground-Truth requests/signatures and backtrack data across threads.
+- **Pull ALL captures & logs to host first**: Call `emulator_pull_artifacts(session_logs=true)` and inspect `session/net/tls_flows*.jsonl`, `session/net/packets.jsonl`, `session/net/*.pcap`, `session/java/`, and `session/native/` **locally on the host**.
+  - **`tls_flows.jsonl` encoding**: `text` is a sanitized printable-ASCII preview (non-printable/gzip/binary bytes replaced with `.` and flagged `text_sanitized=true`/`has_binary=true`); **`hex` ALWAYS holds the exact unmodified raw bytes** (`captured_bytes`) — decode `hex` for chunked+gzip, protobuf, or binary bodies.
 
 ### Level 3 — Function-Level Black-Box Bisection → Pull to Host (Primary Workhorse)
-- Prefer `trace_add_hook(mode="call")` with **synchronous** `follow_ptrs` and `dump_mem_bytes_per_arg` (up to `65536B`) to record complete paired `(pre_input, post_output, ret_mem, ptr_dumps[])` on candidate sub-functions in a single call — **zero `SIGSTOP` and zero `asm_trace` slowdown**:
-  - Example: `trace_add_hook(so_name="libsign.so", offset="0x2a47c4", mode="call", dump_mem_bytes=4096, dump_mem_bytes_per_arg=[64, 65536], follow_ptrs=[{"arg": 0, "offset": 16, "bytes": 1024, "len_offset": 12}])`
-- Use `mode="entry_only"` (zero-register-clobber) + `sample_rate` / `count_only=true` for hot loops or mid-function probes.
+- Prefer `trace_add_hook(mode="call")` with **synchronous** `follow_ptrs`, `dump_mem_bytes_per_arg` (up to `65536B`), and **`dump_len_from_arg`** (e.g. `dump_len_from_arg={"5": 6}` clamps `arg5`'s dump to `min(cap, args[6])` to avoid blind over-reads) to record complete paired `(pre_input, post_output, ret_mem, ptr_dumps[])` in a single call — **zero `SIGSTOP` and zero `asm_trace` slowdown**:
+  - Example: `trace_add_hook(so_name="libsign.so", offset="0x2a47c4", mode="call", dump_mem_bytes=4096, dump_mem_bytes_per_arg=[64, 65536], dump_len_from_arg={"1": 2}, follow_ptrs=[{"arg": 0, "offset": 16, "bytes": 1024, "len_offset": 12}])`
+- **ARM64 mid-function `BL`/`BLR` call-site safety**: `mode="call"` safely wraps ARM64 `BL`/`BLR` call sites via callee tail-jump (restoring exact original SP before resuming `target_addr + 4`, logged with `callsite_bl_hook=true`); for non-call mid-function probes or hot loops use `mode="entry_only"` (zero-register-clobber) + `sample_rate` / `count_only=true`.
+- **Crash visibility**: Always check `get_summary().target_process` (`target_alive`, `target_crashed`, `recent_exit_info`, `dead_traced_pids`) if hooks stop firing or an app exits unexpectedly.
+- **Multi-agent isolation**: When sharing a device across parallel tasks, pass `session_owner="<task_id>"` to `trace_set_config` and `owner="<task_id>"` to `trace_add_hook` / `trace_remove_hook(clear_all=true, owner="<task_id>")` so cleanup only removes your own hooks.
 - After triggering the target action, call `emulator_pull_artifacts(session_logs=true)` and analyze `session/native/trace_pid_*.jsonl` **locally on the host** to bisect each stage (serialization → compression → salting → encryption → encoding).
 
 ### Level 4 — Instruction-Level `asm_trace` (Last Resort, Narrow Scope Only)

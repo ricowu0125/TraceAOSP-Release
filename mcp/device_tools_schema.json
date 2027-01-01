@@ -1,5 +1,5 @@
 {
-  "instructions": "TraceAOSP is a zero-Frida, zero-root, zero-ptrace Android Runtime Recorder & Oracle (paired with host static/offline tools: ida-mcp, rea, JADX, static_so_inspect, analyze_asm_trace.py, taint_asm_trace.py).\nMANDATORY HOST-SIDE ANALYSIS RULE (STRICT — ZERO EXCEPTIONS):\n  - NEVER read, grep, parse, or analyze trace logs (asm_trace_*.jsonl, native/, java/, modules.jsonl, jni_map.jsonl) or network/packet captures (net/tls_flows*.jsonl, net/packets.jsonl, *.pcap) directly on the Android device (neither via on-device get_asm_trace/get_records/get_java_trace/get_tls_flows/net_get_packets/net_get_http_flows/search_all/slice_algo_trace/get_call_tree nor via adb shell).\n  - On-device tools exist strictly for recording, app/UI control, and lightweight inventory (get_summary, list_dumps, net_pcap_status). Real commercial app traces can reach 10+ GB; analyzing them on the phone is prohibited.\n  - ALWAYS pull session logs, instruction traces, and packet captures onto the local host FIRST via emulator_pull_artifacts(session_logs=true) or emulator_pull_artifacts(remote_path=...), then run ALL analysis locally on the host (re_taint_trace, re_deobf_asm_trace, scripts/analyze_asm_trace.py, scripts/taint_asm_trace.py, local Python/ripgrep/tshark/Wireshark).\nAlgorithm RE 4-Level Escalation Discipline:\n  L1 Static First: For local APKs/.so without packing/anti-fraud, analyze statically on the host first (ida-mcp/rea or static_dex_*/static_so_inspect crypto_constants+xref_rva) before booting.\n  L2 Runtime Capture -> Pull to Host: Capture real traffic passively on device (trace_set_config profile='light' + net_pcap_start; escalate QUIC/bundled-TLS only when diagnostics flag blind spots), collect list_jni_natives()/dump_so(), STOP capture, PULL everything to host via emulator_pull_artifacts(session_logs=true), and perform HTTP/TLS/packet/cross-thread backtracking strictly on the host.\n  L3 Function-Level Bisection -> Pull to Host: Use trace_add_hook(mode='call') + synchronous follow_ptrs + dump_mem_bytes_per_arg (up to 65536B) to record paired (pre_input, post_output, ret_mem, ptr_dumps[]) on device, then pull via emulator_pull_artifacts(session_logs=true) and inspect locally on the host.\n  L4 Instruction-Level asm_trace -> Pull to Host (Last Resort): ONLY on narrowed core crypto/OLLVM/VM sub-functions (never top-level wrappers); defaults to 20000 insns / 2000ms, or set max_instructions=0, max_duration_ms=0, max_bytes_mb=0 for UNLIMITED multi-GB streaming (no 200K/5M/30s/256MB ceiling; stops safely only on ENOSPC). Supports stop_offset, log_range, asm_trace_mem=true (region-tagged stack/module/heap Load/Store EA+val), SIMD q0..q31 diffs, SVC syscalls, ELF/JNI ext_call symbols, filter_tid/lock_first_tid/reg_filter, mem_samples, and ring_buffer_size. After recording finishes, ALWAYS pull asm_trace_*.jsonl to the host via emulator_pull_artifacts(session_logs=true|remote_path=...) and run O(1)-RAM host analyzers (scripts/analyze_asm_trace.py, re_taint_trace, re_deobf_asm_trace, scripts/taint_asm_trace.py) locally — NEVER analyze asm_trace files on the device.\nAnti-False-Negative & Verification Rules:\n  - Never conclude 'not called / null ptr' from 0 records; inspect trace_list_hooks() (hits_by_pid/armed_now), list_processes(), get_summary(), use_gate, truncated_at, and asm_trace_throttled.\n  - Use host macro helpers re_diff_samples (dual-sample diff/entropy/decoding), re_inspect_cpp_buffer (libc++ std::string/vector/descriptor + follow_ptrs generator), re_deobf_asm_trace (OLLVM loop/dispatcher compression), and re_taint_trace (forward/backward ARM64 register+memory+S-box taint slicing) on pulled host files.\n  - Validate final recovered algorithm scripts byte-for-byte against >=2 live Ground-Truth samples before declaring success.\nSession logs live on device under /data/local/trace_aosp/sessions/<sid>/ (modules.jsonl, jni_map.jsonl, java/, native/, net/tls_flows*.jsonl, net/packets.jsonl, net/*.pcap, dumps/) — pull them to host with emulator_pull_artifacts(session_logs=true).\nOne-Click New Device ('一键新机'): device_new_identity(preset, region, clean_packages, save_as, reboot=true), device_profile_list_presets, device_profile_get, device_profile_manage, device_profile_reset.\n",
+  "instructions": "TraceAOSP is a zero-Frida, zero-root, zero-ptrace Android Runtime Recorder & Oracle (paired with host static/offline tools: ida-mcp, rea, JADX, static_so_inspect, analyze_asm_trace.py, taint_asm_trace.py).\nMANDATORY HOST-SIDE ANALYSIS RULE (STRICT — ZERO EXCEPTIONS):\n  - NEVER read, grep, parse, or analyze trace logs (asm_trace_*.jsonl, native/, java/, modules.jsonl, jni_map.jsonl) or network/packet captures (net/tls_flows*.jsonl, net/packets.jsonl, *.pcap) directly on the Android device (neither via on-device get_asm_trace/get_records/get_java_trace/get_tls_flows/net_get_packets/net_get_http_flows/search_all/slice_algo_trace/get_call_tree nor via adb shell).\n  - On-device tools exist strictly for recording, app/UI control, and lightweight inventory (get_summary, list_dumps, net_pcap_status). Real commercial app traces can reach 10+ GB; analyzing them on the phone is prohibited.\n  - ALWAYS pull session logs, instruction traces, and packet captures into the CURRENT WORKING DIRECTORY FIRST via emulator_pull_artifacts(session_logs=true, dest_dir='<current_working_dir>/trace_artifacts') (or omit dest_dir to default to ./trace_artifacts/<label>/; NEVER pull into ~/TraceAOSP_Artifacts/), then run ALL analysis locally on the host (re_taint_trace, re_deobf_asm_trace, scripts/analyze_asm_trace.py, scripts/taint_asm_trace.py, local Python/ripgrep/tshark/Wireshark).\nAlgorithm RE 4-Level Escalation Discipline:\n  L1 Static First: For local APKs/.so without packing/anti-fraud, analyze statically on the host first (ida-mcp/rea or static_dex_*/static_so_inspect crypto_constants+xref_rva) before booting.\n  L2 Runtime Capture -> Pull to Host: Capture real traffic passively on device (trace_set_config profile='light' + net_pcap_start; escalate QUIC/bundled-TLS only when diagnostics flag blind spots), collect list_jni_natives()/dump_so(), STOP capture, PULL everything to host via emulator_pull_artifacts(session_logs=true), and perform HTTP/TLS/packet/cross-thread backtracking strictly on the host.\n  L3 Function-Level Bisection -> Pull to Host: Use trace_add_hook(mode='call') + synchronous follow_ptrs + dump_mem_bytes_per_arg (up to 65536B) to record paired (pre_input, post_output, ret_mem, ptr_dumps[]) on device, then pull via emulator_pull_artifacts(session_logs=true) and inspect locally on the host.\n  L4 Instruction-Level asm_trace -> Pull to Host (Last Resort): ONLY on narrowed core crypto/OLLVM/VM sub-functions (never top-level wrappers); defaults to 20000 insns / 2000ms, or set max_instructions=0, max_duration_ms=0, max_bytes_mb=0 for UNLIMITED multi-GB streaming (no 200K/5M/30s/256MB ceiling; stops safely only on ENOSPC). Supports stop_offset, log_range, asm_trace_mem=true (region-tagged stack/module/heap Load/Store EA+val), SIMD q0..q31 diffs, SVC syscalls, ELF/JNI ext_call symbols, filter_tid/lock_first_tid/reg_filter, mem_samples, and ring_buffer_size. After recording finishes, ALWAYS pull asm_trace_*.jsonl to the host via emulator_pull_artifacts(session_logs=true|remote_path=...) and run O(1)-RAM host analyzers (scripts/analyze_asm_trace.py, re_taint_trace, re_deobf_asm_trace, scripts/taint_asm_trace.py) locally — NEVER analyze asm_trace files on the device.\nAnti-False-Negative & Verification Rules:\n  - Never conclude 'not called / null ptr' from 0 records; inspect trace_list_hooks() (hits_by_pid/armed_now), list_processes(), get_summary(), use_gate, truncated_at, and asm_trace_throttled.\n  - Use host macro helpers re_diff_samples (dual-sample diff/entropy/decoding), re_inspect_cpp_buffer (libc++ std::string/vector/descriptor + follow_ptrs generator), re_deobf_asm_trace (OLLVM loop/dispatcher compression), and re_taint_trace (forward/backward ARM64 register+memory+S-box taint slicing) on pulled host files.\n  - Validate final recovered algorithm scripts byte-for-byte against >=2 live Ground-Truth samples before declaring success.\nSession logs live on device under /data/local/trace_aosp/sessions/<sid>/ (modules.jsonl, jni_map.jsonl, java/, native/, net/tls_flows*.jsonl, net/packets.jsonl, net/*.pcap, dumps/) — pull them to host with emulator_pull_artifacts(session_logs=true).\nOne-Click New Device ('一键新机'): device_new_identity(preset, region, clean_packages, save_as, reboot=true), device_profile_list_presets, device_profile_get, device_profile_manage, device_profile_reset.\n",
   "source_version": "1.3.0",
   "tools": [
     {
@@ -190,6 +190,10 @@
             "description": "Master enable switch (default true)",
             "type": "boolean"
           },
+          "lease_ttl_s": {
+            "description": "Optional lease duration in seconds when session_owner is set (default 1800, max 86400)",
+            "type": "integer"
+          },
           "max_backtrace_depth": {
             "description": "Max native/Java unwind frames (default 12)",
             "type": "integer"
@@ -209,6 +213,14 @@
           "profile": {
             "description": "Profile: off | minimal | light (recommended for heavy apps: all channels except dex_dump) | native | jni | network | full (default full)",
             "type": "string"
+          },
+          "session_owner": {
+            "description": "Optional multi-agent session lease owner ID (e.g. 'task_a'; pass '' to release). Hooks created while set inherit this owner, and conflicting owners get an explicit owner_conflict warning/block.",
+            "type": "string"
+          },
+          "strict_owner": {
+            "description": "If true, reject trace_set_config when another active session_owner holds an unexpired lease (default false = warn only)",
+            "type": "boolean"
           },
           "target_apk": {
             "description": "Target APK filename or path substring (e.g. 'base.apk' or '/data/app/.../app.apk')",
@@ -303,6 +315,10 @@
             "description": "If true, only increment atomic hit counter with zero per-hit JSONL I/O (emits compact native_count milestone records at 1/10/100/.../max_hits or every sample_rate hits)",
             "type": "boolean"
           },
+          "dump_len_from_arg": {
+            "description": "Optional dynamic length clamp for pointer args: map {ptr_arg_idx: len_arg_idx} (e.g. {'5': 6} clamps arg5's dump to min(dump_mem_bytes_per_arg[5], args[6]), or array [null, ..., 6]; prevents blind over-reads past heap buffers in call/entry_only/asm_trace)",
+            "type": "object"
+          },
           "dump_mem_bytes": {
             "description": "Default bytes to pre/post hexdump synchronously for valid pointer args & ret_mem (0..65536; default 64 for call/entry_only, 0 for asm_trace unless explicitly set; emits entry_mem in asm_trace)",
             "type": "integer"
@@ -328,7 +344,7 @@
             "type": "array"
           },
           "hooks": {
-            "description": "Batch mode: array of hook objects ({so_name, offset/offsets/symbol/symbols/address, pid, enabled, mode, arg_count, dump_mem_bytes, dump_mem_bytes_per_arg, follow_ptrs, arg_ptr_mask, backtrace, max_hits, max_lifetime_hits, sample_rate, count_only, filter_tid, lock_first_tid, reg_filter, max_instructions, max_duration_ms, max_bytes_mb, follow_calls, asm_trace_mem, mem_samples, ring_buffer_size, stop_offset, log_range}) across multiple .so files in one atomic update",
+            "description": "Batch mode: array of hook objects ({so_name, offset/offsets/symbol/symbols/address, pid, enabled, owner, mode, arg_count, dump_mem_bytes, dump_mem_bytes_per_arg, dump_len_from_arg, follow_ptrs, arg_ptr_mask, backtrace, max_hits, max_lifetime_hits, sample_rate, count_only, filter_tid, lock_first_tid, reg_filter, max_instructions, max_duration_ms, max_bytes_mb, follow_calls, asm_trace_mem, mem_samples, ring_buffer_size, stop_offset, log_range}) across multiple .so files in one atomic update",
             "type": "array"
           },
           "lock_first_tid": {
@@ -364,7 +380,7 @@
             "type": "array"
           },
           "mode": {
-            "description": "Hook mode: 'call' (enter+leave, default), 'entry_only' (zero-stack-leak tail-jump; safe inside loops/mid-function), or 'asm_trace' (ARM64 & ARM32/Thumb-2 per-instruction assembly trace)",
+            "description": "Hook mode: 'call' (enter+leave, default; ARM64 safely wraps mid-function BL/BLR call sites without shifting SP), 'entry_only' (zero-stack-leak tail-jump; safe inside loops/mid-function), or 'asm_trace' (ARM64 & ARM32/Thumb-2 per-instruction assembly trace)",
             "type": "string"
           },
           "offset": {
@@ -374,6 +390,10 @@
           "offsets": {
             "description": "Batch shorthand: list of RVA offsets (e.g. ['0x1000', '0x2000']) on so_name",
             "type": "array"
+          },
+          "owner": {
+            "description": "Optional multi-agent owner tag (inherits config.session_owner if omitted); allows trace_remove_hook(clear_all=true, owner='...') to clear only this owner's hooks",
+            "type": "string"
           },
           "pid": {
             "description": "Optional PID used to resolve absolute 'address' via /proc/<pid>/maps",
@@ -421,7 +441,7 @@
             "type": "boolean"
           },
           "clear_all": {
-            "description": "If true, remove (or disable) all configured hooks",
+            "description": "If true, remove (or disable) all configured hooks (scoped to 'owner' when owner is provided)",
             "type": "boolean"
           },
           "clear_exhausted": {
@@ -435,6 +455,10 @@
           "hook_id": {
             "description": "Hook ID to remove (or disable when disable_only=true)",
             "type": "integer"
+          },
+          "owner": {
+            "description": "Optional multi-agent owner filter: when set with clear_all/clear_exhausted, only removes/disables hooks belonging to this owner",
+            "type": "string"
           }
         },
         "type": "object"
@@ -456,6 +480,10 @@
           "hook_id": {
             "description": "Optional hook_id filter to return only a single hook",
             "type": "integer"
+          },
+          "owner": {
+            "description": "Optional multi-agent owner filter to list only hooks belonging to this owner",
+            "type": "string"
           },
           "status": {
             "description": "Optional status filter: 'armed' | 'pending' | 'exhausted' | 'disabled' | 'failed' | 'armed_exited'",
@@ -491,7 +519,7 @@
             "type": "boolean"
           },
           "hooks": {
-            "description": "Batch mode: array of Java hook objects ({class_name, method_name/methods, signature, enabled, capture_args, capture_ret, backtrace, max_hits, max_lifetime_hits, override_mode, override_type, override_int, override_str}) across multiple classes in one atomic update",
+            "description": "Batch mode: array of Java hook objects ({class_name, method_name/methods, signature, enabled, owner, capture_args, capture_ret, backtrace, max_hits, max_lifetime_hits, override_mode, override_type, override_int, override_str}) across multiple classes in one atomic update",
             "type": "array"
           },
           "max_hits": {
@@ -509,6 +537,10 @@
           "methods": {
             "description": "Batch shorthand: list of method names on class_name",
             "type": "array"
+          },
+          "owner": {
+            "description": "Optional multi-agent owner tag (inherits config.session_owner if omitted); allows trace_remove_java_hook(clear_all=true, owner='...') to clear only this owner's Java hooks",
+            "type": "string"
           },
           "override_int": {
             "description": "Override value for bool (0/1), int, or long",
@@ -540,7 +572,7 @@
       "inputSchema": {
         "properties": {
           "clear_all": {
-            "description": "If true, remove (or disable) all configured Java hooks",
+            "description": "If true, remove (or disable) all configured Java hooks (scoped to 'owner' when owner is provided)",
             "type": "boolean"
           },
           "clear_exhausted": {
@@ -554,6 +586,10 @@
           "hook_id": {
             "description": "Java hook ID to remove (or disable when disable_only=true)",
             "type": "integer"
+          },
+          "owner": {
+            "description": "Optional multi-agent owner filter: when set with clear_all/clear_exhausted, only removes/disables Java hooks belonging to this owner",
+            "type": "string"
           }
         },
         "type": "object"
@@ -575,6 +611,10 @@
           "hook_id": {
             "description": "Optional Java hook_id filter to return only a single hook",
             "type": "integer"
+          },
+          "owner": {
+            "description": "Optional multi-agent owner filter to list only Java hooks belonging to this owner",
+            "type": "string"
           },
           "status": {
             "description": "Optional status filter: 'active' | 'armed' | 'pending' | 'exhausted' | 'disabled' | 'failed' | 'native_skipped' | 'armed_exited' | 'seen_exited'",
@@ -730,7 +770,7 @@
       "name": "net_remove_ca_cert"
     },
     {
-      "description": "[DO NOT ANALYZE CAPTURES ON DEVICE — PULL TO HOST FIRST!] Always pull <session>/net/tls_flows*.jsonl to the host via emulator_pull_artifacts(session_logs=true) and analyze TLS plaintext flows locally on the host.",
+      "description": "[DO NOT ANALYZE CAPTURES ON DEVICE — PULL TO HOST FIRST!] Always pull <session>/net/tls_flows*.jsonl to the host via emulator_pull_artifacts(session_logs=true) and analyze TLS plaintext flows locally on the host. NOTE on tls_flows.jsonl fields: 'text' is a sanitized printable-ASCII preview (non-printable/gzip/binary bytes are replaced with '.' and flagged with text_sanitized=true/has_binary=true), while 'hex' ALWAYS holds the exact unmodified raw bytes.",
       "inputSchema": {
         "properties": {
           "cursor": {
@@ -771,24 +811,40 @@
       "name": "get_tls_flows"
     },
     {
-      "description": "Start live on-device network packet capture (AF_PACKET) saving both a Wireshark .pcap file and decoded JSONL records (IPv4/IPv6, TCP/UDP/DNS/HTTP/TLS-SNI/QUIC + DNS-IP correlation + UID/package tagging) under <session>/net/.",
+      "description": "Start live on-device network packet capture (AF_PACKET) saving a standard Wireshark .pcap file (LINKTYPE_LINUX_SLL=113, 16-byte Linux cooked header) and optional decoded packets.jsonl (IPv4/IPv6, TCP/UDP/DNS/HTTP/TLS-SNI/gQUIC-CHLO-SNI + DNS-IP correlation + UID/package tagging) under <session>/net/.",
       "inputSchema": {
         "properties": {
           "block_quic": {
-            "description": "Reject UDP:443 via iptables/ip6tables for the target UID (or globally) during capture to force QUIC -> TCP HTTP/2 fallback (default false)",
+            "description": "Reject UDP:443 via iptables/ip6tables for the target UID (or globally) during capture to force QUIC -> TCP HTTP/2 fallback (default false; keep false when capturing QUIC for offline decryption)",
             "type": "boolean"
           },
           "host": {
-            "description": "Optional substring filter on IP, DNS qname, resolved_host, HTTP Host, or TLS SNI",
+            "description": "Optional case-insensitive substring (or comma-separated substrings) filter on IP, DNS qname, resolved_host, HTTP Host, TLS SNI, or gQUIC CHLO SNI",
             "type": "string"
+          },
+          "host_exclude": {
+            "description": "Optional multi-host exclude list (array of strings or comma-separated string; drops matching CDN/media hosts BEFORE counting toward max_packets/max_bytes_mb)",
+            "type": "array"
+          },
+          "host_include": {
+            "description": "Optional multi-host include list (array of strings or comma-separated string, case-insensitive substring match; combined with 'host' if both set)",
+            "type": "array"
           },
           "interface": {
             "description": "Network interface: 'any' (default), 'wlan0', 'eth0', 'tun0', etc.",
             "type": "string"
           },
-          "max_packets": {
-            "description": "Auto-stop after N matched packets (default 10000, 0 = unlimited)",
+          "max_bytes_mb": {
+            "description": "Auto-stop after N MB of matched payload bytes (default 512, 0 = unlimited until ENOSPC; sets stop_reason='max_bytes', truncated=true if hit)",
             "type": "integer"
+          },
+          "max_packets": {
+            "description": "Auto-stop after N matched packets (default 0 = unlimited packets, bounded by max_bytes_mb / ENOSPC; sets stop_reason='max_packets', truncated=true if hit)",
+            "type": "integer"
+          },
+          "owner": {
+            "description": "Optional multi-agent owner label recorded on capture status",
+            "type": "string"
           },
           "port": {
             "description": "Optional TCP/UDP port filter (e.g. 443, 80, 53)",
@@ -798,8 +854,12 @@
             "description": "Optional filter: 'tcp' | 'udp' | 'dns' | 'http' | 'tls' | 'quic' | 'icmp'",
             "type": "string"
           },
+          "save_jsonl": {
+            "description": "Write decoded packets.jsonl alongside .pcap (default true; set false to save ONLY .pcap and eliminate ~40% disk overhead on high-throughput captures)",
+            "type": "boolean"
+          },
           "save_pcap": {
-            "description": "Write standard .pcap file alongside packets.jsonl (default true)",
+            "description": "Write standard .pcap file (LINKTYPE_LINUX_SLL=113) under <session>/net/ (default true)",
             "type": "boolean"
           },
           "target_package": {
@@ -816,7 +876,7 @@
       "name": "net_pcap_start"
     },
     {
-      "description": "Stop the active on-device network packet capture, flush .pcap and packets.jsonl, clean up any capture-scoped QUIC block rule, and return capture statistics + diagnostics. After stopping, ALWAYS pull <session>/net/ to the host via emulator_pull_artifacts(session_logs=true) before analyzing packets or HTTP/TLS flows.",
+      "description": "Stop the active on-device network packet capture, flush .pcap and packets.jsonl, clean up any capture-scoped QUIC block rule, and return explicit stop_reason (manual|max_packets|max_bytes|disk_full), truncated flag, filtered_out_packets, and diagnostics. After stopping, ALWAYS pull <session>/net/ to the host via emulator_pull_artifacts(session_logs=true) before analyzing.",
       "inputSchema": {
         "properties": {},
         "type": "object"

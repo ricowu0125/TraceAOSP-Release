@@ -497,7 +497,7 @@ def tool_emulator_status(args: Dict[str, Any]) -> Dict[str, Any]:
     else:
         next_action = "Device is connected via adb but trace_mcpd is not responding; wait for boot or call emulator_start()."
 
-    return {
+    out_st = {
         "platform": f"{platform.system()}/{platform.machine()}",
         "repo_dir": str(REPO_DIR),
         "sdk_root": str(sdk) if sdk else None,
@@ -518,6 +518,12 @@ def tool_emulator_status(args: Dict[str, Any]) -> Dict[str, Any]:
         "mcp_health": health,
         "next_action": next_action,
     }
+    if isinstance(health, dict) and health.get("active_session"):
+        out_st["session_note"] = (
+            "mcp_health.active_session reflects the last persisted session_dir from config.json on device; "
+            "call trace_set_config(target_package=..., new_session=true) to start a fresh session."
+        )
+    return out_st
 
 
 def tool_emulator_start(args: Dict[str, Any]) -> Dict[str, Any]:
@@ -658,6 +664,11 @@ def tool_emulator_start(args: Dict[str, Any]) -> Dict[str, Any]:
         "local_port": DEFAULT_PORT,
         "mcp_health": health,
     }
+    if isinstance(health, dict) and health.get("active_session"):
+        res_boot["session_note"] = (
+            "mcp_health.active_session is carried over from the previous boot's persisted config.json; "
+            "call trace_set_config(target_package=..., new_session=true) to create a fresh session directory."
+        )
     _maybe_add_reminder(res_boot)
     return res_boot
 
@@ -1654,8 +1665,8 @@ def build_instructions() -> str:
         "  - NEVER read, grep, parse, or analyze trace logs (asm_trace_*.jsonl, native/, java/, modules.jsonl, jni_map.jsonl) "
         "or packet/TLS captures (net/tls_flows*.jsonl, net/packets.jsonl, *.pcap) directly on the Android device "
         "(neither via on-device get_asm_trace/get_records/get_java_trace/get_tls_flows/net_get_packets/net_get_http_flows/search_all/slice_algo_trace/get_call_tree nor via adb shell).\n"
-        "  - ALWAYS pull ALL trace logs, instruction traces, and network captures onto the local host FIRST via "
-        "emulator_pull_artifacts(session_logs=true) or emulator_pull_artifacts(remote_path=...), then run ALL log/packet/HTTP/TLS/OLLVM/taint analysis locally on the host "
+        "  - ALWAYS pull ALL trace logs, instruction traces, and network captures into the CURRENT WORKING DIRECTORY FIRST via "
+        "emulator_pull_artifacts(session_logs=true, dest_dir='<current_working_dir>/trace_artifacts') (or omit dest_dir to default to ./trace_artifacts/<label>/ — NEVER pull to ~/TraceAOSP_Artifacts/), then run ALL log/packet/HTTP/TLS/OLLVM/taint analysis locally on the host "
         "(re_taint_trace, re_deobf_asm_trace, scripts/analyze_asm_trace.py, scripts/taint_asm_trace.py, local Python/ripgrep/tshark/Wireshark).\n"
         "Host lifecycle & pull tools:\n"
         "  - Call emulator_status() to check whether our custom TraceAOSP_ARM64 emulator/device is running.\n"
@@ -1663,7 +1674,7 @@ def build_instructions() -> str:
         "(calling any on-device tool also auto-wakes TraceAOSP_ARM64 automatically when installed).\n"
         "  - Call emulator_install_release() if the TraceAOSP system image is not installed or needs an upgrade.\n"
         "  - Call emulator_install_apk(apk_path=...) to install any local .apk / .apks / .xapk onto the phone.\n"
-        "  - Call emulator_pull_artifacts(session_logs=true) to pull the ENTIRE active session (native/, java/, net/ pcaps+tls+packets, dumps/ asm_trace+so+dex, modules.jsonl, jni_map.jsonl) onto host disk BEFORE any analysis, or emulator_pull_artifacts(package=..., extract_libs=true) for APKs/.so.\n"
+        "  - Call emulator_pull_artifacts(session_logs=true, dest_dir='<current_working_dir>/trace_artifacts') to pull the ENTIRE active session (native/, java/, net/ pcaps+tls+packets, dumps/ asm_trace+so+dex, modules.jsonl, jni_map.jsonl) into the current working directory BEFORE any analysis, or emulator_pull_artifacts(package=..., extract_libs=true, dest_dir='<current_working_dir>/trace_artifacts') for APKs/.so.\n"
         "  - For static analysis of pulled APKs/DEX/.so: if the `rea` MCP server is available, prefer `rea` for F5 pseudo-code & Xrefs; otherwise use built-in static_dex_search, static_dex_decompile (JADX CLI single-class), and static_so_inspect (ELF64/ELF32 symbols/strings/objdump) with zero GUI.\n"
         "  - Call emulator_devices(select_serial=...) to switch between an emulator and a physical TraceAOSP phone (e.g. Pixel 2).\n"
         "MANDATORY LIFECYCLE RULE:\n"

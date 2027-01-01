@@ -914,6 +914,153 @@ def _scan_arm64_xrefs(data: bytes, elf: Dict[str, Any], target_rva: int, limit: 
     return hits
 
 
+def _estimate_arm64_func_entry(data: bytes, elf: Dict[str, Any], code_rva: int) -> Optional[int]:
+    """Walk backward up to 256 ARM64 instructions to locate the enclosing function prologue RVA."""
+    for s in elf["sections"]:
+        if (s["flags"] & 0x4) == 0 or s["size"] < 8:
+            continue
+        sec_off = s["offset"]
+        sec_va = s["addr"] if s["addr"] else (elf["file_off_to_va"](sec_off) or 0)
+        if not (sec_va <= code_rva < sec_va + s["size"]):
+            continue
+        rel = (code_rva - sec_va) & ~3
+        max_back = min(256, rel // 4)
+        for step in range(0, max_back + 1):
+            cur_rel = rel - step * 4
+            if sec_off + cur_rel + 4 > len(data):
+                break
+            w = struct.unpack_from("<I", data, sec_off + cur_rel)[0]
+            # PACIASP / PACIBSP / BTI c / BTI jc
+            is_pac_bti = w in (0xD503233F, 0xD503237F, 0xD503245F, 0xD50324DF)
+            # SUB SP, SP, #imm (0xD10003FF mask 0xFF8003FF)
+            is_sub_sp = (w & 0xFF8003FF) == 0xD10003FF
+            # STP Xt1, Xt2, [SP, #-imm]! (pre-indexed store pair to SP: 0xA98003E0 mask 0xFFC003E0, imm7 negative)
+            is_stp_pre = (w & 0xFFC003E0) == 0xA98003E0 and ((w >> 21) & 1) == 1
+            if not (is_pac_bti or is_sub_sp or is_stp_pre):
+                continue
+            if cur_rel == 0:
+                return sec_va
+            prev = struct.unpack_from("<I", data, sec_off + cur_rel - 4)[0]
+            prev_is_term = (
+                (prev & 0xFFFFFC1F) == 0xD65F0000  # RET / RETAA / RETAB
+                or (prev & 0xFC000000) == 0x14000000  # B (tail call)
+                or (prev & 0xFFFFFC1F) == 0xD61F0000  # BR
+                or (prev & 0xFFE0001F) == 0xD4200000  # BRK
+                or prev == 0xD503201F  # NOP
+                or prev == 0x00000000  # UDF / alignment padding
+            )
+            if prev_is_term:
+                return sec_va + cur_rel
+        break
+    return None
+
+
+def _scan_tls_signatures(data: bytes, elf: Dict[str, Any], filt: str, limit: int) -> Dict[str, Any]:
+    """Scan stripped bundled TLS/gQUIC .so files for BoringSSL/OpenSSL/gQUIC/mbedTLS/wolfSSL
+    anchor strings, exported symbols, and ARM64 xref + estimated function entry RVAs."""
+    tls_sym_names = {
+        "SSL_write", "SSL_read", "SSL_write_ex", "SSL_read_ex", "SSL_do_handshake",
+        "SSL_get_servername", "SSL_CTX_set_keylog_callback", "SSL_new", "SSL_CTX_new",
+        "mbedtls_ssl_write", "mbedtls_ssl_read", "mbedtls_ssl_handshake",
+        "wolfSSL_write", "wolfSSL_read", "wolfSSL_connect",
+        "gnutls_record_send", "gnutls_record_recv",
+    }
+    exported = [
+        {"name": s["name"], "rva": hex(s["value"]), "size": s["size"], "table": s["table"]}
+        for s in elf["symbols"]
+        if s["defined"] and (s["name"] in tls_sym_names or "DeriveKeys" in s["name"] or "ssl_log_secret" in s["name"])
+    ]
+
+    anchors: List[Tuple[str, str, bytes, str]] = [
+        ("gQUIC", "CryptoUtils::DeriveKeys (initial)", b"QUIC key expansion",
+         "Hook enclosing function entry (arg0=premaster, arg2=client_nonce, arg3=server_nonce) + pull .pcap -> scripts/decrypt_pcap_quic.py"),
+        ("gQUIC", "CryptoUtils::DeriveKeys (forward-secure)", b"QUIC forward secure key expansion",
+         "Same DeriveKeys function (2nd hit per connection holds forward-secure premaster)"),
+        ("gQUIC", "QUIC key diversification", b"QUIC key diversification",
+         "QuicHKDF / DiversifyKey anchor in Chromium/Cronet gQUIC"),
+        ("TLS 1.3 Keylog", "CLIENT_HANDSHAKE_TRAFFIC_SECRET", b"CLIENT_HANDSHAKE_TRAFFIC_SECRET",
+         "Hook ssl_log_secret enclosing function to dump SSLKEYLOGFILE secrets for TLS 1.3 TCP:443"),
+        ("TLS 1.3 Keylog", "SERVER_HANDSHAKE_TRAFFIC_SECRET", b"SERVER_HANDSHAKE_TRAFFIC_SECRET",
+         "BoringSSL/OpenSSL TLS 1.3 handshake keylog anchor"),
+        ("TLS 1.3 Keylog", "CLIENT_TRAFFIC_SECRET_0", b"CLIENT_TRAFFIC_SECRET_0",
+         "BoringSSL/OpenSSL TLS 1.3 application traffic keylog anchor"),
+        ("TLS 1.3 Keylog", "SERVER_TRAFFIC_SECRET_0", b"SERVER_TRAFFIC_SECRET_0",
+         "BoringSSL/OpenSSL TLS 1.3 server traffic keylog anchor"),
+        ("TLS 1.2 Keylog", "CLIENT_RANDOM", b"CLIENT_RANDOM",
+         "BoringSSL/OpenSSL TLS 1.2 master-secret keylog anchor"),
+        ("BoringSSL", "ssl/ssl_lib.cc (SSL_read/SSL_write)", b"ssl/ssl_lib.cc",
+         "BoringSSL core SSL_read/SSL_write compilation unit"),
+        ("BoringSSL", "ssl/tls13_both.cc", b"ssl/tls13_both.cc",
+         "BoringSSL TLS 1.3 handshake compilation unit"),
+        ("BoringSSL", "ssl/t1_lib.cc", b"ssl/t1_lib.cc",
+         "BoringSSL TLS extension/SNI compilation unit"),
+        ("BoringSSL", "third_party/boringssl", b"third_party/boringssl",
+         "Embedded BoringSSL tree path"),
+        ("mbedTLS", "mbedtls_ssl_handshake", b"mbedtls_ssl_handshake",
+         "Embedded mbedTLS handshake anchor"),
+        ("wolfSSL", "wolfSSL_connect", b"wolfSSL_connect",
+         "Embedded wolfSSL handshake anchor"),
+    ]
+
+    scan_secs = [
+        s for s in elf["sections"]
+        if s["name"] in (".rodata", ".data", ".data.rel.ro") and s["size"] > 0
+    ]
+    if not scan_secs:
+        scan_secs = [{"name": "file", "offset": 0, "size": len(data), "addr": 0}]
+
+    f_low = filt.lower()
+    matches: List[Dict[str, Any]] = []
+    seen = set()
+
+    for s in scan_secs:
+        chunk = data[s["offset"] : s["offset"] + s["size"]]
+        for family, role, pat, advice in anchors:
+            if f_low and f_low not in family.lower() and f_low not in role.lower() and f_low not in pat.decode("ascii", "ignore").lower():
+                continue
+            pos = 0
+            while len(matches) < limit:
+                idx = chunk.find(pat, pos)
+                if idx < 0:
+                    break
+                foff = s["offset"] + idx
+                va = (s["addr"] + idx) if s["addr"] else elf["file_off_to_va"](foff)
+                key = (role, va if va is not None else foff)
+                if key not in seen:
+                    seen.add(key)
+                    rec: Dict[str, Any] = {
+                        "family": family,
+                        "role": role,
+                        "string": pat.decode("ascii", errors="ignore"),
+                        "section": s["name"],
+                        "string_rva": hex(va) if va is not None else hex(foff),
+                        "file_offset": hex(foff),
+                        "advice": advice,
+                    }
+                    if elf["arch"] == "arm64" and va is not None:
+                        xrefs = _scan_arm64_xrefs(data, elf, va, limit=6)
+                        enriched_xrefs = []
+                        for xr in xrefs:
+                            xpc = int(xr["rva"], 16)
+                            ent = _estimate_arm64_func_entry(data, elf, xpc)
+                            xitem = dict(xr)
+                            if ent is not None:
+                                xitem["estimated_func_entry_rva"] = hex(ent)
+                            enriched_xrefs.append(xitem)
+                        rec["xrefs"] = enriched_xrefs
+                    matches.append(rec)
+                pos = idx + len(pat)
+        if len(matches) >= limit:
+            break
+
+    return {
+        "exported_tls_symbols": exported[:40],
+        "anchor_matches_count": len(matches),
+        "anchor_matches": matches,
+        "detected_stacks": sorted({m["family"] for m in matches}),
+    }
+
+
 def tool_static_so_inspect(args: Dict[str, Any], sdk_root: Optional[Path]) -> Dict[str, Any]:
     raw_path = (args.get("path") or "").strip()
     so_name = (args.get("so_name") or "").strip()
@@ -1126,9 +1273,19 @@ def tool_static_so_inspect(args: Dict[str, Any], sdk_root: Optional[Path]) -> Di
         base_meta["xrefs"] = hits
         return base_meta
 
+    if action == "tls_signatures":
+        res = _scan_tls_signatures(data, elf, filt, limit)
+        base_meta.update(res)
+        base_meta["hint"] = (
+            "For stripped BoringSSL/gQUIC libraries, inspect anchor_matches[].xrefs[].estimated_func_entry_rva "
+            "(verify prologue via action='disasm'), then hook the function entry via trace_add_hook(mode='call', "
+            "dump_len_from_arg=...) and pull .pcap + native logs to host for scripts/decrypt_pcap_quic.py."
+        )
+        return base_meta
+
     return {
         "ok": False,
-        "error": f"Unknown action '{action}'. Use 'summary', 'symbols', 'strings', 'crypto_constants', 'xref_rva', or 'disasm'.",
+        "error": f"Unknown action '{action}'. Use 'summary', 'symbols', 'strings', 'crypto_constants', 'tls_signatures', 'xref_rva', or 'disasm'.",
     }
 
 
@@ -1259,7 +1416,14 @@ def tool_emulator_pull_artifacts(
 
     label = package or (Path(active_session).name if active_session else "device")
     label = re.sub(r"[^A-Za-z0-9_.-]+", "_", label)
-    dest_dir = Path(os.path.expanduser(dest_raw)).resolve() if dest_raw else (Path.home() / "TraceAOSP_Artifacts" / label)
+    if dest_raw:
+        dest_dir = Path(os.path.expanduser(dest_raw)).resolve()
+    else:
+        cwd = Path.cwd().resolve()
+        # Default directly inside the current working directory (./trace_artifacts/<label>/)
+        # rather than ~/TraceAOSP_Artifacts/, keeping pulled logs/pcaps/traces inside the active workspace.
+        base_root = cwd if (str(cwd) != "/" and os.access(cwd, os.W_OK)) else Path.home()
+        dest_dir = base_root / "trace_artifacts" / label
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     pulled: List[str] = []
@@ -2208,8 +2372,9 @@ STATIC_HOST_TOOLS: List[Dict[str, Any]] = [
         "description": (
             "[MANDATORY BEFORE ANY LOG / TRACE / PACKET ANALYSIS] Pull ALL active TraceAOSP session logs & captures "
             "(session_logs=true: native/, java/, net/ .pcap+packets.jsonl+tls_flows*.jsonl, dumps/ asm_trace_*.jsonl+.bin+.dex, "
-            "modules.jsonl, jni_map.jsonl), installed APK(s), or any multi-GB trace file onto the local host in O(1) RAM. "
-            "NEVER read or analyze trace logs or packet captures on the Android device — ALWAYS pull them to host first!"
+            "modules.jsonl, jni_map.jsonl), installed APK(s), or any multi-GB trace file into the CURRENT WORKING DIRECTORY "
+            "(pass dest_dir='<current_working_dir>/trace_artifacts'; defaults to ./trace_artifacts/<label>/, NEVER ~/TraceAOSP_Artifacts/). "
+            "NEVER read or analyze trace logs or packet captures on the Android device — ALWAYS pull them to the current working directory first!"
         ),
         "inputSchema": {
             "type": "object",
@@ -2219,12 +2384,12 @@ STATIC_HOST_TOOLS: List[Dict[str, Any]] = [
                 "extract_libs": {"type": "boolean", "description": "When pulling package APK(s), also extract lib/*/*.so to dest_dir/lib/ (default false)"},
                 "session_dumps": {"type": "boolean", "description": "Pull active TraceAOSP session dumps/ (unpacked DEX, .so, asm_trace) and net/ pcaps (default false; prefer session_logs=true to also include native/java/modules/jni_map)"},
                 "session_dir": {"type": "string", "description": "Optional explicit on-device session_dir (defaults to active session)"},
-                "remote_path": {"type": "string", "description": "Optional arbitrary on-device file or directory path to pull (supports multi-GB O(1)-RAM chunked transfer)"},
+                "remote_path": {"type": "string", "description": "Optional arbitrary on-device file or directory path to pull (supports multi-GB O(1)-RAM chunked transfer; preserves session channel subdirs java/native/net/dumps)"},
                 "delete_after_pull": {"type": "boolean", "description": "Optional: delete remote_path under /data/local/trace_aosp/sessions/ after successful pull to reclaim Android storage (default false)"},
                 "start_line": {"type": "integer", "description": "Optional 1-based inclusive start line for fast incremental pull of remote_path (uses adb exec-out without pulling the full file)"},
                 "end_line": {"type": "integer", "description": "Optional 1-based inclusive end line for incremental pull of remote_path"},
                 "tail_lines": {"type": "integer", "description": "Optional last N lines to pull incrementally from remote_path (e.g. last 2000 lines of net/tls_flows.jsonl)"},
-                "dest_dir": {"type": "string", "description": "Optional local output directory (defaults to ~/TraceAOSP_Artifacts/<label>/)"},
+                "dest_dir": {"type": "string", "description": "Local output directory inside the CURRENT WORKING DIRECTORY (RECOMMENDED: pass '<current_working_dir>/trace_artifacts'; defaults to ./trace_artifacts/<label>/, NOT ~/TraceAOSP_Artifacts/)"},
             },
         },
     },
@@ -2270,6 +2435,7 @@ STATIC_HOST_TOOLS: List[Dict[str, Any]] = [
             "Pure-Python ELF64 & ELF32 static analyzer (+ optional objdump disassembler) for any local .so file "
             "or a .so inside an .apk. Supports: 'summary' (hardening/JNI/TLS exports), 'symbols' (hookable RVAs), "
             "'strings' (.rodata/.data strings with RVAs), 'crypto_constants' (AES/SM4/SHA256/MD5/ChaCha20/TEA/CRC32/Base64 table RVAs), "
+            "'tls_signatures' (pinpoints stripped BoringSSL/OpenSSL/gQUIC DeriveKeys/keylog/SSL_read anchor RVAs + ARM64 xrefs + estimated function entry RVAs), "
             "'xref_rva' (ARM64 ADRP+ADD/LDR/ADR/literal cross-references to target_rva), and 'disasm'."
         ),
         "inputSchema": {
@@ -2277,8 +2443,8 @@ STATIC_HOST_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "path": {"type": "string", "description": "Local path to a .so file (or an .apk file when so_name is provided)"},
                 "so_name": {"type": "string", "description": "Optional .so basename/substring to auto-extract when path is an .apk"},
-                "action": {"type": "string", "description": "'summary' (default) | 'symbols' | 'strings' | 'crypto_constants' | 'xref_rva' | 'disasm'"},
-                "filter": {"type": "string", "description": "Optional substring filter for action='symbols', 'strings', or 'crypto_constants'"},
+                "action": {"type": "string", "description": "'summary' (default) | 'symbols' | 'strings' | 'crypto_constants' | 'tls_signatures' | 'xref_rva' | 'disasm'"},
+                "filter": {"type": "string", "description": "Optional substring filter for action='symbols', 'strings', 'crypto_constants', or 'tls_signatures'"},
                 "target_rva": {"type": "string", "description": "Target hex RVA (e.g. from strings or crypto_constants) for action='xref_rva'"},
                 "jni_only": {"type": "boolean", "description": "For action='symbols', return only Java_* / JNI_* exports (default false)"},
                 "include_imports": {"type": "boolean", "description": "For action='symbols', include undefined imported symbols (default false)"},
